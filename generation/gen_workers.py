@@ -69,7 +69,8 @@ import time
 import traceback
 import multiprocessing as mp
 
-from models.coder_profiles import PACKED_GPT_OSS_PROFILES, _model_basename
+from generation.short_context import completion_stop_id, is_qwen3_tokenizer
+from models.coder_profiles import PACKED_GPT_OSS_PROFILES, PROFILED_CODERS, QWEN3_8B, _model_basename
 from runtime.gpu_runtime import (
     _estimated_weight_gib,
     uses_bounded_gpt_oss_repack,
@@ -468,7 +469,16 @@ def _canonical_generated_text(tokenizer, token_ids, generated_text):
     return decoded or original
 
 
-def render_chat_prompt(tokenizer, messages, *, reasoning_effort=None):
+def render_chat_prompt(tokenizer, messages, *, reasoning_effort=None, problem=None):
+    if is_qwen3_tokenizer(tokenizer):
+        prompt = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+        # TTT-Discover's Qwen3Renderer puts the opener in the prompt, outside
+        # the sampled trajectory. HF templates differ on whether they add it.
+        return prompt if prompt.rstrip().endswith("<think>") else prompt + "<think>\n"
+    if problem in {"ahc039", "ahc058"}:
+        from prompts.task.ahc import render_chat
+        return render_chat(messages, reasoning_effort=reasoning_effort or "high")
     options = {} if reasoning_effort is None else {"reasoning_effort": str(reasoning_effort)}
     try:
         return tokenizer.apply_chat_template(
@@ -487,6 +497,9 @@ def native_final_answer_scope(tokenizer, token_ids, *, prompt_text="", require_f
     None retains legacy extraction for tokenizers without a native reasoning
     protocol. An empty string means the required final answer is absent.
     """
+    if is_qwen3_tokenizer(tokenizer):
+        from generation.output_validation import ttt_response_text
+        return ttt_response_text(tokenizer, token_ids)
     added_vocab = getattr(tokenizer, "get_added_vocab", None)
     native = dict(added_vocab()) if callable(added_vocab) else {}
     native.update(zip(getattr(tokenizer, "all_special_tokens", ()),
@@ -544,7 +557,7 @@ def _hf_short_result(model, tokenizer, prompt_ids, device, options):
     import torch
     from generation.short_context import complete_short_context
 
-    stop_ids = tokenizer.encode("<|return|>", add_special_tokens=False)
+    stop_ids = [completion_stop_id(tokenizer)]
 
     async def sample(ids, budget):
         inputs = torch.tensor([ids], dtype=torch.long, device=device)
@@ -827,8 +840,8 @@ def _coder_queue_capacity(total_rollouts, workers, micro_batch, throughput):
     return capacity + (8 if throughput else 0)
 
 
-def gpt_oss_coder_engine_options(total_rollouts, *, use_cuda_graphs=False,
-                                 shared_lora=True, rollout_workers=0, micro_batch=0):
+def coder_engine_options(total_rollouts, *, use_cuda_graphs=False,
+                         shared_lora=False, rollout_workers=0, micro_batch=0):
     options = {
         "enable_moe_shared_loras": True,
         "enable_mixed_moe_lora_format": True,
@@ -955,14 +968,18 @@ def _vllm_engine_kwargs(model_name, max_seq_length, load_in_4bit,
             for key in ("max_lora_rank", "max_loras", "max_cpu_loras",
                         "fully_sharded_loras"):
                 kwargs.pop(key, None)
-    if _model_basename(model_name) in PACKED_GPT_OSS_PROFILES:
+    profile = _model_basename(model_name)
+    if profile == QWEN3_8B:
+        # Leave sampling to the policy, including the absence of top-k filtering.
+        kwargs["generation_config"] = "vllm"
+    if profile in PROFILED_CODERS:
         if hardware_profile == "B200_full_ram":
             # B200's automatic FlashInfer/TRTLLM path downloads kernels at
             # startup; bundled FlashAttention (FA4 on SM100) works offline.
             attention = dict(kwargs.get("attention_config") or {})
             attention.setdefault("backend", "FLASH_ATTN")
             kwargs["attention_config"] = attention
-        elif hardware_profile in HOPPER_GPU_MEMORY_GIB:
+        elif hardware_profile in HOPPER_GPU_MEMORY_GIB and profile in PACKED_GPT_OSS_PROFILES:
             # Hopper's bundled FA3 supports GPT-OSS's learned attention sinks.
             attention = dict(kwargs.get("attention_config") or {})
             attention.setdefault("backend", "FLASH_ATTN")
@@ -1392,7 +1409,7 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
         sampling = dict(
             n=1, temperature=float(options["temperature"]), top_p=float(options["top_p"]),
             skip_special_tokens=True,
-            stop_token_ids=tokenizer.encode("<|return|>", add_special_tokens=False),
+            stop_token_ids=[completion_stop_id(tokenizer)],
             seed=_vllm_rollout_seed(seed, step, int(options.get("seed_rank", rank)),
                                     group, ordinal, options.get("seed_epoch", 0)))
         if async_engine:
@@ -2227,7 +2244,7 @@ class GenerationPool:
         try:
             self._start_workers(range(self.num_workers), initial=True)
         except BaseException:
-            if _model_basename(model_name) == "gpt-oss-20b":
+            if _model_basename(model_name) in {"gpt-oss-20b", QWEN3_8B}:
                 self.shutdown()
             raise
         self.sleep_supported = bool(
@@ -3276,8 +3293,8 @@ class PhasedVLLMGenerationPool:
     def _create_pool(self, **options):
         startup_reservation = nullcontext(0)
         parallel_bytes = 0
-        b200_20b = (self._pool_kwargs.get("hardware_profile") == "B200_full_ram"
-                    and _model_basename(self._pool_kwargs["model_name"]) == "gpt-oss-20b")
+        small_replica = (self._pool_kwargs.get("hardware_profile") == "B200_full_ram"
+                         and _model_basename(self._pool_kwargs["model_name"]) in {"gpt-oss-20b", QWEN3_8B})
         if self.host_memory_admission is not None:
             cards = int(self._pool_kwargs["num_workers"])
             # Lazy checkpoint pages are reclaimable. Reserve staging memory.
@@ -3285,7 +3302,7 @@ class PhasedVLLMGenerationPool:
             tp = int(self._pool_kwargs.get("vllm_tensor_parallel_size") or 0)
             pp = int(self._pool_kwargs.get("vllm_pipeline_parallel_size") or 1)
             engines = cards // (tp * pp) if tp > 0 else 1
-            if ((self._shared_gpt_oss or b200_20b) and engines > 1
+            if ((self._shared_gpt_oss or small_replica) and engines > 1
                     and uses_throughput_profile(self._pool_kwargs.get("hardware_profile"))
                     and self._pool_kwargs.get("vllm_staged_loading")):
                 # Reserve a complete model's host footprint for each parallel
@@ -3299,10 +3316,10 @@ class PhasedVLLMGenerationPool:
         with startup_reservation as reserved:
             if parallel_bytes and reserved >= parallel_bytes:
                 options["vllm_staged_loading"] = False
-                setting_log_only("[pool] loading GPT-OSS replicas concurrently with "
+                setting_log_only("[pool] loading coder replicas concurrently with "
                                  f"{reserved / 2**30:.1f} GiB of host RAM admitted", flush=True)
-            elif parallel_bytes and b200_20b:
-                setting_log_only(f"[pool] loading 20B engines one at a time: parallel startup needs "
+            elif parallel_bytes and small_replica:
+                setting_log_only(f"[pool] loading engines one at a time: parallel startup needs "
                                  f"{parallel_bytes / 2**30:.1f} GiB of host RAM, "
                                  f"{reserved / 2**30:.1f} GiB admitted", flush=True)
             return GenerationPool(**(self._pool_kwargs | options))
@@ -3368,8 +3385,7 @@ class PhasedVLLMGenerationPool:
                             f"vLLM sleep level {self._sleep_level}")
                         setting_log_only(
                             f"[pool] {prefix} ready; {detail}", flush=True)
-                    elif int(self._pool_kwargs.get(
-                            "vllm_persistent_workers", -1)) == 0:
+                    elif self._pool_kwargs.get("vllm_persistent_workers") == 0:
                         setting_log_only(
                             "[pool] transient generation engines selected; no "
                             "host-RAM weight backups, and all CUDA/NCCL "

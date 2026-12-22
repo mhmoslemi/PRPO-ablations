@@ -16,7 +16,7 @@ import re
 import subprocess
 from typing import Dict, Iterable, List, Optional
 
-from models.coder_profiles import _model_basename
+from models.coder_profiles import QWEN3_8B, _model_basename
 from runtime.hardware_profiles import HOPPER_GPU_MEMORY_GIB
 
 
@@ -528,6 +528,8 @@ def derive_vllm_tensor_parallel_size(num_gpus: int,
 
 def known_attention_heads(model_name: str) -> Optional[int]:
     """Fast preflight for the model families explicitly supported here."""
+    if _model_basename(model_name) == QWEN3_8B:
+        return 32
     name = str(model_name or "").lower()
     if "gpt-oss-20b" in name:
         return 64

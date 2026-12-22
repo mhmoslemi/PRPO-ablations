@@ -13,6 +13,40 @@ their model/hardware profiles, prompts, training/search settings, evaluation
 budgets, timeouts, and interpreter. `--erdos-config` and `--ahc058-config` select
 different YAMLs. The existing B200 hardware profile resolves the local model.
 
+## Qwen3-8B on B200
+
+For a single task on one card, select the physical GPU with `AVAILABLE_GPUS`.
+For example, run AC1 on GPU 0 with the local evaluator.
+
+```sh
+AVAILABLE_GPUS=0 sh run.sh --config configs/ac1.yaml \
+    --coder-model-name Qwen/Qwen3-8B --evaluation-backend local
+```
+
+Use `AVAILABLE_GPUS=0,1` for two replicas of the same run. To run the two
+independent jobs above with one GPU each, use
+`sh run-commands/erdos-ahc058-b200.sh --coder-model-name Qwen/Qwen3-8B`.
+For the AC1 hinge launcher, use
+`sh run-commands/ac1/hinge-b200.sh --ac1-gpus 6 --coder-model-name Qwen/Qwen3-8B`.
+For three independent AC1 seeds on GPUs 5, 6 and 7, use
+`sh run-commands/ac1/ablation-b200.sh --coder-model-name Qwen/Qwen3-8B`.
+The existing presets still default to GPT-OSS. Start a fresh run when switching
+models. Resume a Qwen run with its own `--resume runs/RUN_DIR`.
+
+The launcher uses offline weights by default. Place the original BF16 checkpoint
+under `/root/nas/Mohammad/models/Qwen3-8B` or pass its local directory ending in
+`Qwen3-8B` to `--coder-model-name`. The B200 profile uses one vLLM engine per
+rollout GPU and alternates generation with HF + PEFT training. Each adapter
+trains Q/K/V/O, gate/up/down and the output head. The task, rewards, search
+and advantage mode come from the usual configuration. Qwen uses a 32,768-token
+context, a `<think>` prompt prefix and `<|im_end|>` to stop.
+
+The suite estimates 64 GiB of host RAM per Qwen GPU for model copies, loading
+and optimizer state. It applies the largest job's allowance to every job in
+the suite. Use `--model-ram-reserve-gib` to override the per-job estimate.
+
+## Shared evaluation
+
 The shared evaluator has **200 logical CPUs exclusively for evaluation**.
 Four physical CPU cores per GPU job are reserved separately. Those reservations
 do not reduce the 200. The launch plan verifies that the permitted CPU set has
@@ -22,7 +56,7 @@ changes the separate model reservation.
 
 The B200 runner uses 2 GiB of host headroom, matching `B200_full_ram`, instead
 of the common launcher's 128 GiB B300 default. With 1062.5 GiB available, the
-planning allowances are 640 GiB for the two model jobs, 200 GiB for evaluation,
+planning allowances are 640 GiB for the two GPT-OSS jobs, 200 GiB for evaluation,
 and 2 GiB for the host, leaving a 110 GiB activation-offload cap per run. These
 are estimates, not measured usage or sandbox memory limits. Use
 `--host-reserve-gib` to override the headroom.

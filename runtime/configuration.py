@@ -26,8 +26,8 @@ from runtime.hardware_profiles import (
 
 from prompts.base import UPSTREAM_COMMIT
 from models.coder_profiles import (
-    PACKED_GPT_OSS_PROFILES, _apply_coder_model_profile, _model_basename,
-    _resolve_coder_token_limits,
+    PACKED_GPT_OSS_PROFILES, QWEN3_8B, _apply_coder_model_profile, _model_basename,
+    _resolve_coder_token_limits, same_coder_checkpoint, supported_coder,
 )
 
 
@@ -119,7 +119,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         "differentiable training backend.")
     p.add_argument(
         "--coder-model-name", default=None,
-        help="GPT-OSS checkpoint name or local path for generation and LoRA training.")
+        help="GPT-OSS or Qwen/Qwen3-8B checkpoint name or local path for generation and LoRA training.")
     p.add_argument("--load-in-4bit", action="store_const", const=True, default=None)
     p.add_argument("--max-seq-length", type=int, default=None)
     p.add_argument("--context-short", action=argparse.BooleanOptionalAction, default=None,
@@ -286,6 +286,10 @@ def _resolve_training_backend(backend, model_name):
     """
     resolved = str(backend).strip().lower()
     checkpoint = str(model_name).strip().lower()
+    if _model_basename(checkpoint) == QWEN3_8B:
+        if resolved not in ("auto", "hf"):
+            raise ValueError("Qwen3-8B requires the HF + PEFT backend (backend: auto or hf)")
+        return "hf"
     if resolved == "auto":
         return "unsloth" if "gpt-oss" in checkpoint else "hf"
     requires_unsloth = ("gpt-oss" in checkpoint and "unsloth-bnb-4bit" in checkpoint)
@@ -435,11 +439,11 @@ def load_config():
     if saved:
         # Older runs stored the effective rollout base under model_name.
         saved_coder = saved.pop("model_name", None) or saved.get("coder_model_name")
-        if not _model_basename(saved_coder).startswith("gpt-oss-"):
-            raise ValueError("--resume requires a saved GPT-OSS checkpoint. Start a fresh run with GPT-OSS.")
+        if not supported_coder(saved_coder):
+            raise ValueError("--resume requires a saved GPT-OSS or Qwen3-8B checkpoint")
         saved_trainer = saved.pop("training_model_name", None)
         saved.pop("coder_training_model_name", None)
-        if saved_trainer and saved_trainer != saved_coder:
+        if saved_trainer and not same_coder_checkpoint(saved_trainer, saved_coder):
             raise ValueError("--resume requires a LoRA trained on the saved coder checkpoint")
         saved["coder_model_name"] = saved_coder
         resume_keys = set(merged) | {
@@ -613,10 +617,16 @@ def load_config():
         raise ValueError("coder_model_name must be a non-empty checkpoint name or path")
     coder_name = local_checkpoint(coder_name.strip(), merged["hardware_profile"])
     coder_basename = _model_basename(coder_name)
-    if not coder_basename.startswith("gpt-oss-"):
-        raise ValueError("coder_model_name must select a GPT-OSS checkpoint")
+    if not supported_coder(coder_name):
+        raise ValueError("coder_model_name must select a GPT-OSS or Qwen3-8B checkpoint")
     if saved:
         saved_basename = _model_basename(saved["coder_model_name"])
+        if QWEN3_8B in (saved_basename, coder_basename):
+            if not same_coder_checkpoint(saved["coder_model_name"], coder_name):
+                raise ValueError("--resume requires the same coder checkpoint as the saved run")
+            for key in ("lora_rank", "lora_alpha", "lora_dropout"):
+                if key in saved and merged[key] != saved[key]:
+                    raise ValueError(f"--resume requires the saved Qwen3-8B {key}")
         if ({saved_basename, coder_basename} <= PACKED_GPT_OSS_PROFILES
                 and saved_basename != coder_basename):
             raise ValueError("--resume requires the same GPT-OSS model size as the saved run")
@@ -641,6 +651,11 @@ def load_config():
             "GPT-OSS coder reasoning supports low, medium, or high; high is "
             "its maximum native effort")
     _resolve_coder_token_limits(merged)
+    if coder_basename == QWEN3_8B:
+        if merged.get("load_in_4bit") or str(merged.get("vllm_quantization") or "").lower() not in ("", "auto", "none"):
+            raise ValueError("Qwen3-8B uses BF16 for both vLLM and HF training. Disable quantization.")
+        if merged["max_seq_length"] > 32_768:
+            raise ValueError("Qwen3-8B supports at most 32768 context tokens without RoPE scaling")
 
     if args.problem_type is not None:
         merged["problem_type"] = args.problem_type

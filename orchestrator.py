@@ -45,8 +45,8 @@ from diagnostics.console import (
 )
 from diagnostics.evaluation_progress import CpuEvaluationProgress, write_progress_line
 from models.coder_profiles import (
-    PACKED_GPT_OSS_PROFILES, _coder_model_profile as _coder_model_profile,
-    _coder_vllm_persistent_workers, _model_basename as _model_basename,
+    PACKED_GPT_OSS_PROFILES, QWEN3_8B, _coder_model_profile as _coder_model_profile,
+    _coder_vllm_persistent_workers, _model_basename as _model_basename, same_coder_checkpoint,
 )
 from runtime.configuration import (
     _build_arg_parser as _build_arg_parser,
@@ -359,6 +359,9 @@ def _save_adapter(model, exp_dir, step_idx, *, directory_name=None, base_policy=
     if getattr(model, "_ttt_gpt_oss_shared_lora", False):
         from models.gpt_oss_lora import save_shared_adapter
         save_shared_adapter(model, out_dir, base_policy=base_policy)
+    elif getattr(getattr(model, "config", None), "model_type", None) == "qwen3":
+        # PEFT's auto mode would also export the 1.16 GiB frozen LM head.
+        model.save_pretrained(out_dir, save_embedding_layers=False)
     else:
         model.save_pretrained(out_dir)
     return out_dir
@@ -433,6 +436,11 @@ def _load_adapter(model, adapter_dir, *, announce=True):
         else:
             raise FileNotFoundError(f"no adapter weights found under {adapter_dir}")
 
+    if getattr(getattr(model, "config", None), "model_type", None) == "qwen3":
+        from peft import get_peft_model_state_dict
+        expected = get_peft_model_state_dict(model, save_embedding_layers=False)
+        if weights.keys() != expected.keys():
+            raise ValueError(f"Qwen3 adapter targets do not match the trainer: {adapter_dir}")
     set_peft_model_state_dict(model, weights)
     if announce:
         setting_log_only(f"[resume] loaded LoRA adapter from {adapter_dir}")
@@ -1329,11 +1337,6 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         base_messages.append(None if local_replay else problem.build_prompt(pc))
 
     coder_effort = getattr(cfg, "coder_reasoning_effort", None)
-    if cfg.problem in {"ahc039", "ahc058"}:
-        from prompts.task.ahc import render_chat
-        render_prompt = lambda messages: render_chat(messages, reasoning_effort=coder_effort or "high")
-    else:
-        render_prompt = lambda messages: render_chat_prompt(tokenizer, messages, reasoning_effort=coder_effort)
 
     prompt_jobs = []
     for g, _parent in enumerate(parents):
@@ -1342,8 +1345,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         prompt_jobs.append({
             "parent_group": g,
             "messages": messages,
-            "prompt_text": (None if local_replay else
-                            render_prompt(messages)),
+            "prompt_text": (None if local_replay else render_chat_prompt(
+                tokenizer, messages, reasoning_effort=coder_effort, problem=cfg.problem)),
             "coder_reasoning_effort": coder_effort,
             "count": count,
         })
@@ -1583,6 +1586,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 saved_rows = (isolated_batch["candidates"] if isolated_batch is not None
                               else [item["meta"] for item in pending_artifacts])
                 for row in saved_rows:
+                    if "model_name" in row and not same_coder_checkpoint(row["model_name"], cfg.coder_model_name):
+                        raise RuntimeError(f"Saved rollout belongs to a different coder at step {step_idx}")
                     if row.get("rollout_adapter") != rollout_policy_meta.get("rollout_adapter"):
                         raise RuntimeError(f"Saved rollout belongs to a different sampling policy at step {step_idx}")
                     if row.get("reference_adapter") != rollout_policy_meta.get("reference_adapter"):
@@ -1759,6 +1764,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 reference = record["reference_logprobs"]
                 row = {
                     **rollout_policy_meta,
+                    "model_name": cfg.coder_model_name,
                     "group": record["group_id"], "rollout": record["rollout_index"],
                     "final_answer": record["_final_answer_text"],
                     "format_issue": record["output_format_issue"],
@@ -2759,7 +2765,10 @@ def _main(trainer_startup, run_resources):
 
 
     save_initial_seeds = cfg.problem in {"erdos", "ac2", "sums_diffs"} and start_step == 0
-    if resume_payload is None and (is_trimul or hinge_mode or save_initial_seeds or cfg.reset):
+    # Persistent vLLM engines cache LoRAs by path. The pre-update policy
+    # must never share adapter_step000 with the first learned weights.
+    qwen3 = getattr(cfg, "coder_model_profile", None) == QWEN3_8B
+    if resume_payload is None and (qwen3 or is_trimul or hinge_mode or save_initial_seeds or cfg.reset):
         if current_policy_adapter_path is None:
             current_policy_adapter_path = Path(_save_adapter(
                 model, exp_dir, start_step, directory_name="adapter_initial",
@@ -2826,20 +2835,20 @@ def _main(trainer_startup, run_resources):
             vllm_log_path=vllm_log_path,
         )
         shared_lora = getattr(model, "_ttt_gpt_oss_shared_lora", False)
-        unsharded_20b = (
+        unsharded_small = (
             cfg.hardware_profile == "B200_full_ram" and cfg.generation_backend == "vllm"
-            and getattr(cfg, "coder_model_profile", None) == "gpt-oss-20b"
+            and getattr(cfg, "coder_model_profile", None) in {"gpt-oss-20b", QWEN3_8B}
             and cfg.vllm_tensor_parallel_size == cfg.vllm_pipeline_parallel_size == 1)
-        if shared_lora or unsharded_20b:
-            from generation.gen_workers import gpt_oss_coder_engine_options
+        if shared_lora or unsharded_small:
+            from generation.gen_workers import coder_engine_options
             capture_rollouts = cfg.groups_per_step * cfg.group_size
             if cfg.hardware_profile in HOPPER_GPU_MEMORY_GIB and cfg.gen_micro_batch > 0:
                 capture_rollouts = min(capture_rollouts, cfg.gen_micro_batch)
-            pool_options["vllm_engine_options"] = gpt_oss_coder_engine_options(
+            pool_options["vllm_engine_options"] = coder_engine_options(
                 capture_rollouts,
                 use_cuda_graphs=uses_throughput_profile(cfg.hardware_profile),
                 shared_lora=shared_lora,
-                rollout_workers=(cfg.num_gpus if unsharded_20b else 0),
+                rollout_workers=(cfg.num_gpus if unsharded_small else 0),
                 micro_batch=cfg.gen_micro_batch,
             )
         if cfg.generation_backend == "vllm":
@@ -3149,9 +3158,7 @@ def _main(trainer_startup, run_resources):
             # A newly initialized GPT-OSS LoRA has zero output. Resumed
             # and updated policies must use their actual saved adapter.
             sample_base_policy = nibi_ttt_rollouts and not resume_dir and step == 0
-            # Use immutable learner snapshots when an adapter can also be
-            # revisited for KL scoring. vLLM caches LoRA weights by path.
-            use_checkpoint = nibi_ttt_rollouts or (reference_reset is not None and not cfg.no_train)
+            use_checkpoint = qwen3 or nibi_ttt_rollouts or (reference_reset is not None and not cfg.no_train)
             sampling_adapter = current_policy_adapter_path if use_checkpoint else None
             stats = train_step(
                 backend, model, tokenizer, sampler, optimizer, step, step_cfg,

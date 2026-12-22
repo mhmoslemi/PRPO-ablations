@@ -21,7 +21,7 @@ def skipped_ahc_evaluation(meta):
 def _validate_local_batch(rows, cfg, *, allow_pending=False):
     """Check all saved inputs before starting the trainer or rewriting any results."""
     from experiment_io import load_rollout_logprobs
-    from models.coder_profiles import PACKED_GPT_OSS_PROFILES, _model_basename
+    from models.coder_profiles import same_coder_checkpoint
 
     order = set()
     skipped_count = 0
@@ -37,11 +37,7 @@ def _validate_local_batch(rows, cfg, *, allow_pending=False):
             if type(index) is not int or not 0 <= index < len(rows) or index in order:
                 raise InfrastructureError(f"Invalid saved evaluation order: {path}")
             order.add(index)
-        saved_model = meta.get("model_name")
-        model_matches = (saved_model == cfg.coder_model_name or (
-            _model_basename(saved_model) in PACKED_GPT_OSS_PROFILES
-            and _model_basename(saved_model) == _model_basename(cfg.coder_model_name)))
-        if (not model_matches
+        if (not same_coder_checkpoint(meta.get("model_name"), cfg.coder_model_name)
                 or meta.get("advantage_mode", "entropic") != cfg.advantage_mode
                 or bool(meta.get("context_short", False)) != cfg.context_short):
             raise InfrastructureError(f"Saved local policy settings changed: {path}")
@@ -102,7 +98,7 @@ def inspect_shared_ac2_resume(run, cfg):
     import torch
     from evaluation.nibi import partial_rollouts
 
-    checkpoint = torch.load(run / "training_state.pt", map_location="cpu", mmap=True, weights_only=True)
+    checkpoint = torch.load(str(run / "training_state.pt"), map_location="cpu", mmap=True, weights_only=True)
     step = checkpoint["next_step"]
     adapter = run / checkpoint["adapter_dir"]
     if (not 0 <= step < cfg.num_steps or not checkpoint["sampler"]["states"]

@@ -4,6 +4,11 @@ import json
 from pathlib import Path
 
 PACKED_GPT_OSS_PROFILES = frozenset({"gpt-oss-20b", "gpt-oss-120b"})
+QWEN3_8B = "qwen3-8b"
+PROFILED_CODERS = PACKED_GPT_OSS_PROFILES | {QWEN3_8B}
+ATTENTION_MLP_AND_HEAD = (
+    "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "lm_head",
+)
 
 
 def _profile_default(merged, key, value, explicit_keys):
@@ -17,9 +22,28 @@ def _model_basename(model_name):
     return normalized.rsplit("/", 1)[-1].lower()
 
 
+def supported_coder(model_name):
+    name = _model_basename(model_name)
+    return name == QWEN3_8B or name.startswith("gpt-oss-")
+
+
+def same_coder_checkpoint(first, second):
+    """Recognize the same profiled checkpoint under a Hub ID or host-local path."""
+    name = _model_basename(first)
+    return first == second or (name in PROFILED_CODERS and name == _model_basename(second))
+
+
 def _coder_model_profile(model_name):
     """Return the automatic runtime contract for explicitly supported coders."""
     basename = _model_basename(model_name)
+    if basename == QWEN3_8B:
+        return {
+            "name": basename,
+            "native_context": 32_768,
+            "max_output": 32_768,
+            "training_4bit": False,
+            "training_memory_fraction": 0.88,
+        }
     if basename in PACKED_GPT_OSS_PROFILES:
         return {
             "name": basename,
@@ -115,7 +139,15 @@ def _apply_coder_model_profile(merged, explicit_keys=frozenset()):
 
     native_context = int(profile["native_context"])
     merged["coder_model_profile"] = str(profile["name"])
-    _profile_default(merged, "coder_reasoning_effort", str(profile["reasoning_effort"]), explicit_keys)
+    if profile["name"] == QWEN3_8B:
+        # Existing task presets carry Harmony and MoE options. Qwen3 uses
+        # its native thinking template and a dense MLP on every replica.
+        merged.pop("coder_reasoning_effort", None)
+        merged.pop("gpt_oss_shared_lora", None)
+        merged["vllm_enable_expert_parallel"] = False
+        merged["target_modules"] = ATTENTION_MLP_AND_HEAD
+    else:
+        _profile_default(merged, "coder_reasoning_effort", profile["reasoning_effort"], explicit_keys)
     _profile_default(merged, "max_seq_length", native_context, explicit_keys)
     _profile_default(merged, "max_new_tokens", int(profile["max_output"]), explicit_keys)
 
@@ -134,7 +166,10 @@ def _apply_coder_model_profile(merged, explicit_keys=frozenset()):
     _profile_default(merged, "vllm_quantization", "", explicit_keys)
     _profile_default(merged, "gen_micro_batch", "auto", explicit_keys)
     _profile_default(merged, "vllm_max_num_batched_tokens", "auto", explicit_keys)
-    merged["vllm_runtime_reserve_override_gib"] = float(profile["vllm_runtime_reserve_gib"])
+    if "vllm_runtime_reserve_gib" in profile:
+        merged["vllm_runtime_reserve_override_gib"] = float(profile["vllm_runtime_reserve_gib"])
+    else:
+        merged.pop("vllm_runtime_reserve_override_gib", None)
     _profile_default(merged, "vllm_staged_loading", True, explicit_keys)
     # Exact long-context training policy. This does not shorten, approximate,
     # or discard a trajectory. It selects exact memory-saving execution modes
@@ -153,7 +188,7 @@ def _apply_coder_model_profile(merged, explicit_keys=frozenset()):
         f"[model-profile] {profile['name']}: context limit="
         f"{merged['max_seq_length']}, max generated tokens="
         f"{merged['max_new_tokens']}, reasoning="
-        f"{merged['coder_reasoning_effort']}, rollout target=maximum memory-safe replicas; "
+        f"{merged.get('coder_reasoning_effort', 'thinking')}, rollout target=maximum memory-safe replicas; "
         "explicit YAML/config values take precedence; "
         "exact long-context training enabled",
         flush=True,

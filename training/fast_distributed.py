@@ -10,6 +10,8 @@ from functools import partial
 from types import SimpleNamespace
 import traceback
 
+from models.coder_profiles import QWEN3_8B
+
 
 STANDARD_TRAINING_MEMORY_FRACTION = 0.80
 MAX_STANDARD_TRAINING_MEMORY_FRACTION = 0.90
@@ -47,6 +49,20 @@ def _shared_prefix_token_count(batch):
     return prompt + sum(max(
         0, int(example["response_ids"].shape[1]) - 1)
         for example in batch)
+
+
+def _fits_native_attention(batch, maximum, heads):
+    """Keep Qwen batches on SDPA when separate rows could use fused attention."""
+    from models.model_backend import NATIVE_ATTENTION_SCORE_LIMIT
+
+    if len(batch) * heads * maximum ** 2 <= NATIVE_ATTENTION_SCORE_LIMIT:
+        return True
+    if not _shared_prefix_examples(batch):
+        return False
+    # The common prompt can use unmasked Flash SDPA. Each branch attends
+    # separately to the prompt and all response tokens except the last one.
+    branch = maximum - int(batch[0]["prompt_ids"].shape[1]) - 1
+    return heads * branch * (maximum - 1) <= NATIVE_ATTENTION_SCORE_LIMIT
 
 
 def trainable_parameters(model):
@@ -183,6 +199,8 @@ def broadcast_trainable_parameters(model, source_rank=0):
     parameters = trainable_parameters(model)
     if not parameters:
         raise RuntimeError("fast trainer found no trainable parameters")
+    if dist.get_world_size() == 1:
+        return
     is_source = dist.get_rank() == int(source_rank)
     with torch.no_grad():
         for bucket in parameter_buckets(parameters):
@@ -207,6 +225,13 @@ def reduce_trainable_gradients(model, destination_rank=0, *, group=None):
     parameters = trainable_parameters(model)
     if not parameters:
         raise RuntimeError("fast trainer found no trainable parameters")
+    if dist.get_world_size(group) == 1:
+        # Preserve the reduction's zero contribution for unused targets so
+        # AdamW sees the same gradients without allocating FP32 buckets.
+        for parameter in parameters:
+            if parameter.grad is None:
+                parameter.grad = torch.zeros_like(parameter)
+        return
     is_destination = dist.get_rank() == int(destination_rank)
     with torch.no_grad():
         for bucket in parameter_buckets(parameters):
@@ -404,11 +429,18 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                 cfg, example_length(example))
         )
 
-    def fused_pack_limit():
-        if (fused_long_attention_is_active()
-                and getattr(cfg, "fused_long_attention", False)):
-            return training._FUSED_LONG_SINGLETON_MIN_TOKENS
-        return None
+    qwen_heads = (model.config.num_attention_heads
+                  if getattr(cfg, "coder_model_profile", None) == QWEN3_8B else None)
+
+    def can_pack(batch, candidate, maximum):
+        padded = maximum * (len(batch) + 1)
+        if padded > budget:
+            return False
+        if not (fused_long_attention_is_active() and getattr(cfg, "fused_long_attention", False)):
+            return True
+        if padded >= training._FUSED_LONG_SINGLETON_MIN_TOKENS:
+            return False
+        return not qwen_heads or _fits_native_attention([*batch, candidate], maximum, qwen_heads)
 
     max_examples_per_batch = 64
     if work_queue is None:
@@ -429,11 +461,7 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                     break
                 candidate_length = example_length(candidate)
                 next_maximum = max(maximum, candidate_length)
-                next_padded_tokens = next_maximum * (len(batch) + 1)
-                pack_limit = fused_pack_limit()
-                if (next_padded_tokens > budget
-                        or (pack_limit is not None
-                            and next_padded_tokens >= pack_limit)):
+                if not can_pack(batch, candidate, next_maximum):
                     break
                 batch.append(pending.pop())
                 maximum = next_maximum
@@ -468,11 +496,7 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                     break
                 candidate_length = example_length(candidate)
                 next_maximum = max(maximum, candidate_length)
-                next_padded_tokens = next_maximum * (len(batch) + 1)
-                pack_limit = fused_pack_limit()
-                if (next_padded_tokens > budget
-                        or (pack_limit is not None
-                            and next_padded_tokens >= pack_limit)):
+                if not can_pack(batch, candidate, next_maximum):
                     deferred = candidate
                     break
                 batch.append(candidate)

@@ -2,6 +2,8 @@
 
 import re
 
+from generation.short_context import completion_stop_id, is_qwen3_tokenizer, marker_id
+
 
 def ttt_cpp_program(text):
     """Upstream last_codeblock_postprocess(['cpp'], keep_separators=False)."""
@@ -13,12 +15,20 @@ def ttt_cpp_program(text):
 
 
 def ttt_response_text(tokenizer, token_ids):
-    """Decode the same full response scope as TTT's GPT-OSS renderer."""
-    (return_id,) = tokenizer.encode("<|return|>", add_special_tokens=False)
+    """Preserve TTT's Harmony scope. Only evaluate Qwen code outside thinking."""
+    return_id = completion_stop_id(tokenizer)
     if token_ids.count(return_id) > 1:
         raise ValueError("TTT response contains multiple return tokens")
     if return_id in token_ids:
         token_ids = token_ids[:token_ids.index(return_id)]
+    if is_qwen3_tokenizer(tokenizer):
+        close = marker_id(tokenizer, "</think>")
+        if token_ids.count(close) != 1:
+            return ""
+        token_ids = token_ids[token_ids.index(close) + 1:]
+        if marker_id(tokenizer, "<think>") in token_ids:
+            return ""
+        return tokenizer.decode(token_ids, clean_up_tokenization_spaces=False)
     return tokenizer.decode(token_ids)
 
 
@@ -33,13 +43,7 @@ def ttt_ac1_python_block(text):
 
 
 def ttt_ac1_response_code(tokenizer, token_ids):
-    (return_id,) = tokenizer.encode("<|return|>", add_special_tokens=False)
-    return_count = token_ids.count(return_id)
-    if return_count > 1:
-        raise ValueError(f"TTT AC1 response has {return_count} return tokens")
-    if return_count:
-        token_ids = token_ids[:token_ids.index(return_id)]
-    return ttt_ac1_python_block(tokenizer.decode(token_ids))
+    return ttt_ac1_python_block(ttt_response_text(tokenizer, token_ids))
 
 
 def ttt_ac1_program(block):

@@ -4,7 +4,7 @@ from itertools import zip_longest
 import os
 from pathlib import Path
 
-from models.coder_profiles import PACKED_GPT_OSS_PROFILES
+from models.coder_profiles import PACKED_GPT_OSS_PROFILES, QWEN3_8B
 
 
 B200_MODEL_DIR = Path("/root/nas/Mohammad/models")
@@ -18,10 +18,18 @@ def uses_throughput_profile(profile):
 
 
 def local_checkpoint(model_name, profile):
+    if profile != "B200_full_ram":
+        return model_name
     owner, _, name = str(model_name).lower().partition("/")
-    if profile == "B200_full_ram" and owner == "openai" and name in PACKED_GPT_OSS_PROFILES:
-        for directory in MODEL_DIRS:
-            path = directory / name
+    if owner == "openai" and name in PACKED_GPT_OSS_PROFILES:
+        candidates = (name,)
+    elif owner == "qwen" and name == QWEN3_8B:
+        candidates = ("Qwen3-8B", QWEN3_8B, "Qwen/Qwen3-8B")
+    else:
+        return model_name
+    for directory in MODEL_DIRS:
+        for candidate in candidates:
+            path = directory / candidate
             try:
                 found = path.is_dir()
             except OSError:  # e.g. /root is not searchable for the B300 user

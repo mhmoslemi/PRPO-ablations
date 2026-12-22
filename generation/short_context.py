@@ -1,4 +1,4 @@
-"""TTT-Discover's two-phase GPT-OSS completion protocol."""
+"""Two-phase completion with model-native thinking and end-of-turn tokens."""
 
 CONTEXT_WINDOW = 32_768
 PHASE1_CONTEXT = 26_000
@@ -9,6 +9,31 @@ CONTEXT_BUFFER = 50
 PHASE2_PREFILL = "\n\n... okay, I am out of thinking tokens. I need to send my final message now."
 FINAL_CHANNEL = "<|channel|>final<|message|>"
 FINAL_MARKER = "<|end|><|start|>assistant" + FINAL_CHANNEL
+
+
+def is_qwen3_tokenizer(tokenizer):
+    # vLLM wrappers may expose only the EOS ID, without the string.
+    eos = getattr(tokenizer, "eos_token", None)
+    if eos is not None:
+        return eos == "<|im_end|>"
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_id is None:
+        return False
+    ids = tokenizer.encode("<|im_end|>", add_special_tokens=False)
+    return len(ids) == 1 and ids[0] == eos_id
+
+
+def marker_id(tokenizer, marker):
+    ids = tokenizer.encode(marker, add_special_tokens=False)
+    if len(ids) != 1:
+        raise ValueError(f"Expected one native token for {marker!r}, got {ids}")
+    return ids[0]
+
+
+def completion_stop_id(tokenizer):
+    # Sampling backends interpret a list as independent stop IDs. Never
+    # allow the characters of an unsupported marker to stop a program.
+    return marker_id(tokenizer, "<|im_end|>" if is_qwen3_tokenizer(tokenizer) else "<|return|>")
 
 
 def phase1_budget(prompt_length, limit=None):
@@ -27,12 +52,16 @@ def _contains(tokens, pattern):
 
 def phase2_request(tokenizer, prompt_ids, tokens, limit=None):
     """Return the continuation prefix, budget and injected response span, if needed."""
-    stop = tokenizer.encode("<|return|>", add_special_tokens=False)
     if (len(tokens) < phase1_budget(len(prompt_ids), limit)
-            or (stop and tokens[-len(stop):] == stop)):
+            or tokens[-1] == completion_stop_id(tokenizer)):
         return None
     injected = []
-    if not _contains(tokens, tokenizer.encode(FINAL_CHANNEL, add_special_tokens=False)):
+    if is_qwen3_tokenizer(tokenizer):
+        # The prompt already contains <think>. If the model has started its
+        # answer, continue the program without inserting text.
+        if marker_id(tokenizer, "</think>") not in tokens:
+            injected = tokenizer.encode(PHASE2_PREFILL + "\n</think>\n\n", add_special_tokens=False)
+    elif not _contains(tokens, tokenizer.encode(FINAL_CHANNEL, add_special_tokens=False)):
         end = tokenizer.encode("<|end|>", add_special_tokens=False)
         marker = ("<|start|>assistant" + FINAL_CHANNEL
                   if end and tokens[-len(end):] == end else FINAL_MARKER)

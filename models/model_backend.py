@@ -5,7 +5,7 @@ import os
 import torch
 import weakref
 import diagnostics.terminal_output as _terminal_output
-from models.coder_profiles import PACKED_GPT_OSS_PROFILES
+from models.coder_profiles import ATTENTION_MLP_AND_HEAD, PACKED_GPT_OSS_PROFILES, QWEN3_8B
 
 
 setting_log_only = getattr(
@@ -16,6 +16,7 @@ _FUSED_LONG_ATTENTION = False
 _FUSED_LONG_ATTENTION_DISABLED = False
 _FUSED_LONG_ATTENTION_ACTIVE_REPORTED = False
 _FUSED_LONG_ATTENTION_FALLBACK_REPORTED = False
+NATIVE_ATTENTION_SCORE_LIMIT = 134_217_728
 _SHARED_PREFIX_ATTENTION_LAYOUTS = {}
 _CURRENT_SHARED_PREFIX_ATTENTION_LAYOUT = None
 
@@ -446,10 +447,8 @@ def _ttt_blockwise_attention_forward(
     scale = float(scaling) if scaling is not None else head_dim ** -0.5
     query_offset = key_length - query_length
     score_elements = batch * query_heads * query_length * key_length
-    native_limit = 134_217_728
-
     fused_eligible = bool(
-        score_elements > native_limit
+        score_elements > NATIVE_ATTENTION_SCORE_LIMIT
         and batch == 1
         and attention_mask is None
         and sliding_window is None
@@ -467,7 +466,7 @@ def _ttt_blockwise_attention_forward(
         if fused is not None:
             return fused.transpose(1, 2).contiguous(), None
 
-    if score_elements <= native_limit:
+    if score_elements <= NATIVE_ATTENTION_SCORE_LIMIT:
         native_key = _repeat_kv_heads(key, groups)
         native_value = _repeat_kv_heads(value, groups)
         native_mask = None
@@ -900,8 +899,7 @@ class UnslothBackend(_ModelPlacementBackend):
             target_modules = ATTENTION_AND_HEAD_TARGETS
             # These expert parameters are attached in their shared layout below.
             adapter_options["target_parameters"] = []
-            self.cfg.effective_target_modules = (
-                "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "lm_head")
+            self.cfg.effective_target_modules = ATTENTION_MLP_AND_HEAD
         else:
             target_modules = _resolve_lora_target_modules(
                 self.cfg, getattr(model, "config", None))
@@ -1040,6 +1038,15 @@ class HFBackend(_ModelPlacementBackend):
         hf_config = AutoConfig.from_pretrained(
             training_name, trust_remote_code=True)
         quantization_method = _quantization_method(hf_config)
+        qwen3 = getattr(self.cfg, "coder_model_profile", None) == QWEN3_8B
+        if qwen3:
+            from generation.short_context import completion_stop_id, is_qwen3_tokenizer, marker_id
+            if hf_config.model_type != "qwen3" or getattr(hf_config, "quantization_config", None):
+                raise ValueError("Qwen3-8B requires the original dense, unquantized Qwen3 checkpoint")
+            if not is_qwen3_tokenizer(tokenizer) or completion_stop_id(tokenizer) != tokenizer.eos_token_id:
+                raise ValueError("Qwen3-8B requires a tokenizer with <|im_end|> as EOS")
+            for marker in ("<think>", "</think>"):
+                marker_id(tokenizer, marker)
         if quantization_method == "mxfp4":
             raise RuntimeError(
                 f"{training_name} uses native MXFP4 weights. Train it with "
@@ -1119,6 +1126,13 @@ class HFBackend(_ModelPlacementBackend):
             task_type="CAUSAL_LM",
         )
         model = get_peft_model(model, peft_cfg)
+        if qwen3:
+            # All seven decoder projections per layer plus the untied head.
+            projections = len(ATTENTION_MLP_AND_HEAD) - 1
+            expected = projections * hf_config.num_hidden_layers + 1
+            attached = sum(hasattr(module, "lora_A") for module in model.modules())
+            if attached != expected or not hasattr(model.get_output_embeddings(), "lora_A"):
+                raise RuntimeError(f"Expected Qwen3 LoRA on {expected} projections including lm_head, got {attached}")
         set_gradient_checkpointing(model, False)
         _configure_exact_long_training(model, self.cfg)
         model.print_trainable_parameters()

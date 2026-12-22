@@ -68,7 +68,7 @@ def parser():
     result.add_argument("--runtime-root", default=None,
                         help="Fast runtime parent (default: /dev/shm/ttt-<host>-suites when available).")
     result.add_argument("--offload-budget-gib", type=suite._positive, default=None)
-    result.add_argument("--model-ram-reserve-gib", type=suite._positive, default=320.0)
+    result.add_argument("--model-ram-reserve-gib", type=suite._positive)
     result.add_argument("--eval-ram-per-worker-gib", type=suite._positive, default=1.0)
     result.add_argument("--host-reserve-gib", type=suite._positive, default=128.0)
     result.add_argument("--startup-timeout-s", type=suite._positive, default=120.0)
@@ -96,6 +96,7 @@ def _resume_ac2_jobs(directory, jobs):
     """Bind each trainer to its own checkpoint. The evaluator gets a fresh queue."""
     from types import SimpleNamespace
     from evaluation.resume import inspect_shared_ac2_resume
+    from models.coder_profiles import same_coder_checkpoint
 
     manifest = Path(directory).expanduser().resolve() / "manifest.json"
     previous = json.loads(manifest.read_text())["jobs"]
@@ -104,9 +105,11 @@ def _resume_ac2_jobs(directory, jobs):
     seen = set()
     for name, job in jobs.items():
         old = previous[name]
-        for key in ("seed", "advantage_mode", "config_sha256", "coder_model_name", "evaluation_backend"):
+        for key in ("seed", "advantage_mode", "config_sha256", "evaluation_backend"):
             if old.get(key) != job[key]:
                 raise ValueError(f"{manifest}: {name} changed {key}")
+        if not same_coder_checkpoint(old.get("coder_model_name"), job["coder_model_name"]):
+            raise ValueError(f"{manifest}: {name} changed coder_model_name")
         if not old.get("run_dir"):
             raise ValueError(f"{manifest}: missing run directory for {name}")
         run = Path(old["run_dir"]).resolve(strict=True)
@@ -116,7 +119,7 @@ def _resume_ac2_jobs(directory, jobs):
         cfg = SimpleNamespace(**json.loads((run / "config.json").read_text()))
         if (cfg.problem != "ac2" or cfg.evaluation_backend != "shared"
                 or cfg.seed != job["seed"] or cfg.advantage_mode != job["advantage_mode"]
-                or cfg.coder_model_name != job["coder_model_name"]):
+                or not same_coder_checkpoint(cfg.coder_model_name, job["coder_model_name"])):
             raise ValueError(f"{name}: incompatible AC2 run {run}")
         job["recovery"] = inspect_shared_ac2_resume(run, cfg)
         job["run_dir"] = str(run)
@@ -233,16 +236,6 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         if info is None:
             raise RuntimeError("Cannot determine available host RAM")
         available_ram_gib = info["available"] / suite.GIB
-    memory = suite.memory_plan(available_ram_gib, len(specs), args.workers,
-                               model_reserve=args.model_ram_reserve_gib,
-                               eval_reserve=args.eval_ram_per_worker_gib,
-                               host_reserve=args.host_reserve_gib,
-                               offload_budget=args.offload_budget_gib)
-    if args.standalone_models and args.offload_budget_gib is None:
-        # Keep the aggregate RAM fit check without imposing a per-trainer cap.
-        memory["estimated_offload_headroom_per_run_gib"] = memory["activation_offload_per_run_gib"]
-        memory["activation_offload_per_run_gib"] = None
-
     host = args.host
     suite_id = f"{host}-suite-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
     suite_dir = Path(args.suite_dir).expanduser().resolve() if args.suite_dir else ROOT / "runs" / suite_id
@@ -268,18 +261,25 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         if args.sandbox_timeout_s is not None:
             command.extend(["--sandbox-timeout-s", str(args.sandbox_timeout_s)])
         cpus = None if args.standalone_models else model_cpus[name]
-        settings = suite._runtime_environment(name, spec.gpu_ids, cpus, suite_id,
-                                              runtime_root, suite_dir, memory, host=host)
-        settings.update(TTT_LAUNCH_ADVANTAGE_DEFAULT=mode, TRIOUT=str(seed))
-        if not args.standalone_models:
-            settings["TTT_SUPERVISOR_STALL_S"] = str(STALL_S)
         jobs[name] = {"config": str(path), "config_sha256": spec.digest, "problem": config["problem"],
                       "advantage_mode": mode, "seed": seed,
                       "sandbox_timeout_s": config["sandbox_timeout_s"], "budget_s": config.get("budget_s"),
                       "gpu_ids": spec.gpu_ids, "cpu_ids": cpus, "command": command,
                       "coder_model_name": model_name, "evaluation_backend": "shared",
                       "evaluation_cpu_ids": eval_cpus, "evaluation_workers": args.workers,
-                      "environment": settings, "log": str(suite_dir / f"{name}.log"), "status": "planned"}
+                      "log": str(suite_dir / f"{name}.log"), "status": "planned"}
+    memory = suite.suite_memory_plan(args, available_ram_gib, jobs, args.workers)
+    if args.standalone_models and args.offload_budget_gib is None:
+        # Keep the aggregate RAM fit check without imposing a per-trainer cap.
+        memory["estimated_offload_headroom_per_run_gib"] = memory["activation_offload_per_run_gib"]
+        memory["activation_offload_per_run_gib"] = None
+    for name, job in jobs.items():
+        settings = suite._runtime_environment(name, job["gpu_ids"], job["cpu_ids"], suite_id,
+                                              runtime_root, suite_dir, memory, host=host)
+        settings.update(TTT_LAUNCH_ADVANTAGE_DEFAULT=job["advantage_mode"], TRIOUT=str(job["seed"]))
+        if not args.standalone_models:
+            settings["TTT_SUPERVISOR_STALL_S"] = str(STALL_S)
+        job["environment"] = settings
     if args.resume_suite:
         if any(spec.config["problem"] != "ac2" for spec in specs.values()):
             raise ValueError("--resume-suite requires AC2")

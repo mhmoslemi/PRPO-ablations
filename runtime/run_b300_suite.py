@@ -23,6 +23,7 @@ import time
 import uuid
 
 from config_validation import AHC_PROBLEMS, WEIGHTED_EVALUATION_PROBLEMS
+from models.coder_profiles import QWEN3_8B, _model_basename, same_coder_checkpoint
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TASKS = ("ac1", "ac2", "hadamard")
@@ -86,8 +87,8 @@ def parser():
                         help="Fast runtime parent (default: /dev/shm/ttt-b300-suites when available).")
     result.add_argument("--offload-budget-gib", type=_positive, default=None,
                         help="Activation-offload cap per run; default divides the planned RAM remainder.")
-    result.add_argument("--model-ram-reserve-gib", type=_positive, default=320.0,
-                        help="Planning allowance per run for model/optimizer residency (default: 320 GiB).")
+    result.add_argument("--model-ram-reserve-gib", type=_positive,
+                        help="Override model RAM per job (GPT-OSS 320 GiB, Qwen3-8B 64 GiB per GPU).")
     result.add_argument("--eval-ram-per-worker-gib", type=_positive, default=1.0,
                         help="Planning allowance per active evaluator, not a sandbox memory limit.")
     result.add_argument("--host-reserve-gib", type=_positive, default=128.0,
@@ -199,6 +200,19 @@ def partition_evaluation_cpus(groups, cpu_ids, private_workers):
     # worker cap then uses separate cores; spare siblings remain private to RNA.
     private = [cpu for row in zip_longest(*private_groups) for cpu in row if cpu is not None]
     return sorted(available), private
+
+
+def suite_memory_plan(args, available_gib, jobs, workers):
+    reserve = args.model_ram_reserve_gib
+    if reserve is None:
+        # Each Qwen replica has ~16 GiB of BF16 weights. Allow for trainer
+        # offload, vLLM's sleep backup, loader staging and optimizer overhead.
+        # The planner uses a uniform allowance, so size it for the largest job.
+        reserve = max(64.0 * len(job["gpu_ids"]) if _model_basename(job["coder_model_name"]) == QWEN3_8B
+                      else 320.0 for job in jobs.values())
+    return memory_plan(available_gib, len(jobs), workers, model_reserve=reserve,
+                       eval_reserve=args.eval_ram_per_worker_gib, host_reserve=args.host_reserve_gib,
+                       offload_budget=args.offload_budget_gib, mode=getattr(args, "ram_plan_mode", "strict"))
 
 
 def memory_plan(available_gib, jobs, workers, *, model_reserve, eval_reserve,
@@ -351,12 +365,6 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         if info is None:
             raise RuntimeError("Cannot determine available host RAM")
         available_ram_gib = info["available"] / GIB
-    memory = memory_plan(available_ram_gib, len(tasks), total_workers,
-                         model_reserve=args.model_ram_reserve_gib,
-                         eval_reserve=args.eval_ram_per_worker_gib,
-                         host_reserve=args.host_reserve_gib,
-                         offload_budget=args.offload_budget_gib,
-                         mode=args.ram_plan_mode)
     inventory = gpu_inventory() if inventory is None else inventory
     family = args.host or ("b200" if weighted else "b300")
     paper = ahc_pairs and (args.ahc_protocol or ("paper" if family == "b300" else "ttt")) == "paper"
@@ -378,12 +386,31 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         validate_problem_config(config, source=path, require_complete=True)
         if config.get("problem") != TASK_PROBLEMS[task] or (task in {"ac1", "ac2"} and config.get("problem_type") != task):
             raise ValueError(f"{path} must select {task}")
+        resume = getattr(args, f"{task}_resume")
+        model_name = args.coder_model_name or (
+            config["coder_model_name"] if family == "b200" else "/home/mhm/models/gpt-oss-120b")
+        if resume:
+            resume_path = Path(resume).expanduser().resolve()
+            if not (resume_path / "config.json").is_file():
+                raise ValueError(f"Missing resume configuration: {resume_path / 'config.json'}")
+            saved = json.loads((resume_path / "config.json").read_text())
+            if saved.get("problem") != TASK_PROBLEMS[task]:
+                raise ValueError(f"{task} resume directory belongs to {saved.get('problem')!r}")
+            if task == "rna" and saved.get("dataset", "ttt") != config.get("dataset", "ttt"):
+                raise ValueError("RNA resume YAML must use the saved run's dataset")
+            saved_model = saved.get("model_name") or saved.get("coder_model_name")
+            if saved_model and not args.coder_model_name and family == "b200":
+                model_name = saved_model
+            if (QWEN3_8B in (_model_basename(saved_model), _model_basename(model_name))
+                    and not same_coder_checkpoint(saved_model, model_name)):
+                raise ValueError(f"{task} requires the saved coder checkpoint on resume")
         gpu_ids = parse_ids(getattr(args, f"{task}_gpus"))
         expected_gpus = 1 if task == "rna" or task in WEIGHTED_EVALUATION_PROBLEMS else 2
         if ahc_pairs:
             if config["eval_cpus"] != 2:
                 raise ValueError(f"{task} YAML must use eval_cpus=2 for whole-core pair workers")
-        elif len(gpu_ids) != expected_gpus:
+        elif (len(gpu_ids) != expected_gpus
+              and not (task in DEFAULT_TASKS and _model_basename(model_name) == QWEN3_8B)):
             raise ValueError(f"{task} requires exactly {expected_gpus} GPU(s)")
         if used_gpus.intersection(gpu_ids):
             raise ValueError("GPU assignments overlap between tasks")
@@ -396,8 +423,6 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         command = [sys.executable, str(trainer_root / "runtime" / "run_supervisor.py"), "--",
                    sys.executable, str(trainer_root / "orchestrator.py"), "--config", str(path),
                    "--fused-long-attention"]
-        model_name = args.coder_model_name or (
-            config["coder_model_name"] if family == "b200" else "/home/mhm/models/gpt-oss-120b")
         if family == "b300" or args.coder_model_name:
             command.extend(["--coder-model-name", model_name])
         if not weighted:
@@ -411,15 +436,12 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         capacity = shared_workers
         if weighted:
             from evaluation.weighted_queue import EXECUTION_KEYS, ahc_admission
+            # The weighted queue grants pairs to Erdős and one CPU per AHC
+            # case. Standalone and FIFO launches have their own allocations.
             expected_cpus = 2 if task == "erdos" else 1
-            if task == "erdos" and config["eval_cpus"] != expected_cpus:
-                raise ValueError(f"{task} YAML must use eval_cpus={expected_cpus}")
             task_configs[task] = {key: config[key] for key in EXECUTION_KEYS}
-            if task in AHC_PROBLEMS:
-                # This suite leases one CPU per case. The YAML's two-CPU value
-                # belongs to standalone runs and to whole-core pair workers.
-                task_configs[task]["eval_cpus"] = expected_cpus
-                command.extend(["--eval-cpus", str(expected_cpus)])
+            task_configs[task]["eval_cpus"] = expected_cpus
+            command.extend(["--eval-cpus", str(expected_cpus)])
             capacity = min(config["local_eval_workers"], len(eval_cpus) // expected_cpus)
             if task in AHC_PROBLEMS:
                 task_configs[task]["eval_python"] = os.path.abspath(os.path.join(
@@ -433,21 +455,8 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
                             "--eval-cpus", "1", "--eval-python", args.rna_eval_python])
         else:
             command.extend(["--evaluation-backend", "shared", "--shared-eval-socket", str(socket_path)])
-        resume = getattr(args, f"{task}_resume")
         if resume:
-            resume_path = Path(resume).expanduser().resolve()
-            if not (resume_path / "config.json").is_file():
-                raise ValueError(f"Missing resume configuration: {resume_path / 'config.json'}")
-            saved = json.loads((resume_path / "config.json").read_text())
-            if saved.get("problem") != TASK_PROBLEMS[task]:
-                raise ValueError(f"{task} resume directory belongs to {saved.get('problem')!r}")
-            if task == "rna" and saved.get("dataset", "ttt") != config.get("dataset", "ttt"):
-                raise ValueError("RNA resume YAML must use the saved run's dataset")
             command.extend(["--resume", str(resume_path)])
-        settings = _runtime_environment(task, gpu_ids, model_cpus[task], suite_id, runtime_root, suite_dir, memory,
-                                        host=args.host)
-        if task == "rna":
-            settings["TTT_DEDICATED_EVAL_CPU_IDS"] = ",".join(map(str, rna_cpus))
         jobs[task] = {"config": str(path), "config_sha256": hashlib.sha256(source).hexdigest(),
                       "sandbox_timeout_s": config["sandbox_timeout_s"], "budget_s": config.get("budget_s"),
                       "gpu_ids": gpu_ids, "cpu_ids": model_cpus[task], "command": command,
@@ -455,12 +464,18 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
                       "evaluation_backend": "local" if task == "rna" else "shared",
                       "evaluation_cpu_ids": rna_cpus if task == "rna" else eval_cpus,
                       "evaluation_workers": private_workers if task == "rna" else capacity,
-                      "environment": settings, "log": str(suite_dir / f"{task}.log"), "status": "planned"}
+                      "log": str(suite_dir / f"{task}.log"), "status": "planned"}
         if trainer_root != ROOT:
             jobs[task]["trainer_root"] = str(trainer_root)
         if ahc_pairs:
             jobs[task].update(ahc_protocol="paper" if paper else "ttt",
                               eval_python="/usr/bin/python3" if paper else config["eval_python"])
+    memory = suite_memory_plan(args, available_ram_gib, jobs, total_workers)
+    for task, job in jobs.items():
+        job["environment"] = _runtime_environment(
+            task, job["gpu_ids"], job["cpu_ids"], suite_id, runtime_root, suite_dir, memory, host=args.host)
+        if task == "rna":
+            job["environment"]["TTT_DEDICATED_EVAL_CPU_IDS"] = ",".join(map(str, rna_cpus))
     if weighted:
         shared_workers = total_workers = sum(job["evaluation_workers"] for job in jobs.values())
     service_command = [sys.executable, "-m", "evaluation.shared_service", "--socket", str(socket_path),

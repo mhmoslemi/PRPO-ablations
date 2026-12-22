@@ -173,7 +173,7 @@ def code_reader(model_path, *, tokenizer=None):
 def load_checkpoint(source):
     import torch
 
-    return torch.load(source / "training_state.pt", map_location="cpu", weights_only=False, mmap=True)
+    return torch.load(str(source / "training_state.pt"), map_location="cpu", weights_only=False, mmap=True)
 
 
 def create_branch(source, destination, *, read_code=None, restart_step=RESTART_STEP):
