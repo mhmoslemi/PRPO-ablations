@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Evaluate reference denoisers using the project's sandbox on full Tabula."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from evaluation.denoising_reporting import REPORT_DATA_DIR, prepared_datasets, reporting_program, table_metrics
+from evaluation.sandbox import run_code
+
+BASELINES = Path(__file__).resolve().parent / 'baselines'
+TIMEOUT_S = 8000
+
+
+def evaluate(method, output):
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    source = json.loads((BASELINES / 'sources.json').read_text())[method]
+    code = (BASELINES / f'{method}.py').read_text()
+    if hashlib.sha256(code.encode()).hexdigest() != source['code_sha256']:
+        raise ValueError(f'{method}: reference source hash does not match')
+    dataset = prepared_datasets(REPORT_DATA_DIR)['tabula']
+    cfg = SimpleNamespace(dataset='ttt', eval_seed=42)
+    program = reporting_program(code, cfg, REPORT_DATA_DIR / 'tabula')
+    (output / 'program.py').write_text(program)
+    report = dict(method=method, dataset='tabula', source=source, status='running',
+                  split_seed=0, shape=dataset['shape'], baseline=dataset['baseline'],
+                  candidate_kwargs={'verbose': True}, cpus=2, timeout_s=TIMEOUT_S)
+    path = output / 'metrics.json'
+    path.write_text(json.dumps(report, indent=2) + '\n')
+    print(f'{method}: full Tabula {dataset["shape"]}, sandbox timeout {TIMEOUT_S}s', flush=True)
+    start = time.monotonic()
+    try:
+        result = run_code(program, 'run_denoising', TIMEOUT_S, max_cpus=2,
+                          memory_limit_bytes=None, python_executable=sys.executable,
+                          stdout_feedback=True, include_stderr=True)
+        (output / 'stdout.log').write_text(result.get('stdout', ''))
+        stderr = result.get('stderr', '') + '\n' + result.get('traceback', '')
+        (output / 'stderr.log').write_text(stderr)
+        if not result['ok']:
+            print(stderr, file=sys.stderr, flush=True)
+            raise RuntimeError(result.get('error', 'Evaluation failed'))
+        mse, poisson = result['value']
+        report.update(status='complete', **table_metrics(mse, poisson, dataset['baseline']))
+    except Exception as error:
+        report.update(status='failed', error=str(error))
+    report['elapsed_s'] = time.monotonic() - start
+    path.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+    print(json.dumps(report), flush=True)
+    return report['status'] == 'complete'
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('method', choices=['ttt', 'simpletes'])
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    sys.exit(0 if evaluate(args.method, args.output) else 1)
