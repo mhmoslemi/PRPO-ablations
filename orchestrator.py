@@ -2540,6 +2540,10 @@ def _main(trainer_startup, run_resources):
             evaluation_mode = (f"shared {shared_evaluator.cpu_count}-CPU budget; "
                                f"up to {shared_evaluator.capacity} {cfg.problem} candidates; "
                                f"{cfg.eval_cpus} CPUs per " + ("case" if cfg.problem in {"ahc039", "ahc058"} else "evaluation"))
+        elif shared_evaluator is not None and shared_evaluator.health.get("ac1_worker_target"):
+            evaluation_mode = (f"shared, {shared_evaluator.capacity} workers, "
+                               f"AC1 target {shared_evaluator.health['ac1_worker_target']} when busy, "
+                               f"{cfg.eval_cpus} CPUs per evaluation")
         else:
             evaluation_mode = (f"shared FIFO, {shared_evaluator.capacity} total workers, "
                                f"{cfg.eval_cpus} CPUs per evaluation" if shared_evaluator is not None

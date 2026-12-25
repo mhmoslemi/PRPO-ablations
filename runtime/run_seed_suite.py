@@ -1,4 +1,4 @@
-"""Launch seed sweeps or explicit task jobs on one shared FIFO evaluator.
+"""Launch seed sweeps or explicit task jobs on one shared evaluator.
 
 Every run has its own GPUs, runtime paths and log. All of them send
 candidates to one shared evaluator. By default each worker owns an SMT pair.
@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -44,7 +45,9 @@ def parser():
     result.add_argument("--gpus-per-run", type=suite._positive_int, default=1,
                         help="Number of consecutive entries in --gpus per seed in --runs (default: 1).")
     result.add_argument("--workers", type=suite._positive_int, required=True,
-                        help="Total FIFO workers shared by all jobs.")
+                        help="Total workers shared by all jobs. Defaults to FIFO scheduling.")
+    result.add_argument("--ac1-worker-share", metavar="FRACTION",
+                        help="Target AC1's share of busy workers, e.g. 2/3. Other tasks share spare workers.")
     result.add_argument("--ac1-memory-guard", action="store_true",
                         help="Use the AC1 evaluator's memory limits and low-RAM dispatch pause.")
     workers = result.add_mutually_exclusive_group()
@@ -223,6 +226,17 @@ def _run_specs(args):
 
 def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=None, inventory=None):
     specs = _run_specs(args)
+    ac1_workers = 0
+    if args.ac1_worker_share is not None:
+        problems = {spec.config["problem"] for spec in specs.values()}
+        if "ac1" not in problems or len(problems) < 2:
+            raise ValueError("--ac1-worker-share requires AC1 and at least one other task")
+        try:
+            ac1_workers = round(args.workers * Fraction(args.ac1_worker_share))
+        except (ValueError, ZeroDivisionError) as error:
+            raise ValueError("--ac1-worker-share expects a fraction such as 2/3") from error
+        if not 0 < ac1_workers < args.workers:
+            raise ValueError("--ac1-worker-share must leave at least one worker on each side")
     if args.service_restarts < 0:
         raise ValueError("--service-restarts must be nonnegative")
     gpu_ids = [gpu for spec in specs.values() for gpu in spec.gpu_ids]
@@ -319,10 +333,13 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
                        "--worker-cpus", str(worker_cpus)]
     if args.ac1_memory_guard:
         service_command.append("--ac1-memory-guard")
+    if ac1_workers:
+        service_command.extend(["--ac1-workers", str(ac1_workers)])
     return {"version": 1, "suite_id": suite_id, "directory": str(suite_dir),
             "service_restarts": args.service_restarts, "memory": memory, "gpu_inventory": inventory,
             "jobs": jobs, "total_evaluation_workers": args.workers,
             "evaluator": {"socket": str(socket_path), "workers": args.workers, "cpu_ids": eval_cpus,
+                          **({"ac1_worker_target": ac1_workers} if ac1_workers else {}),
                           "service_cpu_ids": [], "mode": "pairs", "task_configs": {},
                           "candidate_cpus": next(iter(candidate_cpus)) if len(candidate_cpus) == 1 else None,
                           "worker_cpus": worker_cpus,

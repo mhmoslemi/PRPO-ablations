@@ -1,4 +1,4 @@
-"""One local FIFO for complete CPU evaluations from independent GPU runs.
+"""One local queue for complete CPU evaluations from independent GPU runs.
 
 The broker owns the queue and CPU slots. Each admitted job runs the existing
 Problem.compute_reward in a fresh CPU-only process, including its verifier.
@@ -7,6 +7,7 @@ Problem.compute_reward in a fresh CPU-only process, including its verifier.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import asdict
 import fcntl
 import hashlib
@@ -235,7 +236,13 @@ class SharedQueue:
     supported_problems = PAIRED_PROBLEMS | AHC_PROBLEMS
     pair_cpus = 2  # Every request owns one whole pair; the weighted queue leases CPUs itself.
 
-    def __init__(self, state_dir, pairs, *, launch=None, start_dispatch=True, ac1_memory_guard=False):
+    def __init__(self, state_dir, pairs, *, launch=None, start_dispatch=True, ac1_memory_guard=False,
+                 ac1_workers=0):
+        self.pairs = list(pairs)
+        if ac1_workers and not 0 < ac1_workers < len(self.pairs):
+            raise ValueError("AC1's worker target must leave at least one worker for other tasks")
+        self.ac1_workers = ac1_workers
+        self._job_problems = {}
         self.memory_guard = AC1MemoryGuard() if ac1_memory_guard else None
         if self.memory_guard:
             self.supported_problems = {"ac1"}
@@ -247,7 +254,6 @@ class SharedQueue:
         except BlockingIOError:
             self.lock_file.close()
             raise RuntimeError("Another evaluator owns this queue") from None
-        self.pairs = list(pairs)
         if self.pairs and self.pair_cpus is not None:  # not the weighted queue
             self.pair_cpus = len(self.pairs[0])  # 2, or 1 for one-thread workers
         # slot -> [job token, worker process, next retry]: the job has ended but
@@ -284,6 +290,11 @@ class SharedQueue:
                 self._clean_files(row["sequence"])
         self.db.execute("UPDATE jobs SET state='queued', slot=NULL WHERE state='running'")
         self.db.commit()
+        # Cache only the task name, so dispatch never has to parse the entire
+        # backlog of large rollout payloads to find the next AC1 candidate.
+        if self.ac1_workers:
+            for row in self.db.execute("SELECT sequence,payload FROM jobs WHERE state='queued'"):
+                self._job_problems[row["sequence"]] = json.loads(row["payload"])["config"]["problem"]
         self.active = {}
         self.stopping = False
         self.failure = None
@@ -296,6 +307,7 @@ class SharedQueue:
         with self.condition:
             counts = dict(self.db.execute("SELECT state,COUNT(*) FROM jobs GROUP BY state").fetchall())
             return {"protocol": PROTOCOL, "workers": len(self.pairs), "cpu_count": sum(map(len, self.pairs)),
+                    **({"ac1_worker_target": self.ac1_workers} if self.ac1_workers else {}),
                     **({"memory_paused": self.memory_guard.paused} if self.memory_guard else {}),
                     "mode": "pairs", "supported_problems": sorted(self.supported_problems),
                     "cpu_ids": [cpu for pair in self.pairs for cpu in pair],
@@ -330,6 +342,8 @@ class SharedQueue:
                 "INSERT INTO jobs(namespace,identity,digest,payload,state,token,submitted) VALUES(?,?,?,?,?,?,?)",
                 (namespace, identity, digest, encoded, "queued", uuid.uuid4().hex, time.time()))
             self.db.commit()
+            if self.ac1_workers:
+                self._job_problems[cursor.lastrowid] = payload["config"]["problem"]
             self.condition.notify_all()
             return {"sequence": cursor.lastrowid, "state": "queued"}
 
@@ -387,6 +401,7 @@ class SharedQueue:
         return {"cancelled": True}
 
     def _clean_files(self, sequence):
+        self._job_problems.pop(sequence, None)
         for suffix in ("request.json", "result.json", "status.json", "worker.log"):
             (self.directory / f"job-{sequence}.{suffix}").unlink(missing_ok=True)
 
@@ -477,6 +492,26 @@ class SharedQueue:
             self._clean_files(sequence)
             del self.active[slot]
 
+    def _next_job(self):
+        if not self.ac1_workers:
+            return self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY sequence LIMIT 1").fetchone()
+
+        # Count occupied slots, not launches: evaluation times vary by task.
+        running = Counter(self._job_problems[seq] for seq, _, _ in self.active.values())
+        heads = {}
+        for (seq,) in self.db.execute("SELECT sequence FROM jobs WHERE state='queued' ORDER BY sequence"):
+            heads.setdefault(self._job_problems[seq], seq)
+        if not heads:
+            return None
+        ac1 = heads.pop("ac1", None)
+        if ac1 is not None and (running["ac1"] < self.ac1_workers or not heads):
+            sequence = ac1
+        else:
+            # Share all remaining capacity evenly, in FIFO order within each task.
+            task = min(heads, key=lambda name: (running[name], heads[name]))
+            sequence = heads[task]
+        return self.db.execute("SELECT * FROM jobs WHERE sequence=?", (sequence,)).fetchone()
+
     def _dispatch(self):
         try:
             while True:
@@ -488,7 +523,7 @@ class SharedQueue:
                     for slot, pair in enumerate(self.pairs):
                         if slot in self.active or slot in self.draining:
                             continue
-                        row = self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY sequence LIMIT 1").fetchone()
+                        row = self._next_job()
                         if row is None:
                             break
                         if self.memory_guard and not self.memory_guard.allow_dispatch():
@@ -586,6 +621,8 @@ def main():
     parser.add_argument("--socket")
     parser.add_argument("--state-dir")
     parser.add_argument("--workers", type=int, default=75)
+    parser.add_argument("--ac1-workers", type=int, default=0,
+                        help="Target running AC1 evaluations under contention. Idle slots are shared.")
     parser.add_argument("--ac1-memory-guard", action="store_true",
                         help="AC1 only. Limit each worker to 50 GiB and pause dispatch below 250 GiB available.")
     parser.add_argument("--worker-cpus", type=int, choices=(1, 2), default=2,
@@ -609,6 +646,8 @@ def main():
         return
     if args.ac1_memory_guard and (args.cpu_budget is not None or args.worker_cpus != 1 or args.workers > 80):
         parser.error("--ac1-memory-guard requires at most 80 single-CPU FIFO workers")
+    if args.ac1_workers and (args.cpu_budget is not None or args.ac1_memory_guard):
+        parser.error("--ac1-workers requires a mixed, fixed-worker queue")
     if not args.socket or not args.state_dir:
         parser.error("--socket and --state-dir are required")
     if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
@@ -655,7 +694,8 @@ def main():
                 ahc_evaluator.close()
             raise
     else:
-        broker = SharedQueue(args.state_dir, pairs, ac1_memory_guard=args.ac1_memory_guard)
+        broker = SharedQueue(args.state_dir, pairs, ac1_memory_guard=args.ac1_memory_guard,
+                             ac1_workers=args.ac1_workers)
     stopping = threading.Event()
     try:
         with SharedServer(path, broker) as server:
