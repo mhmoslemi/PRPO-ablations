@@ -1,0 +1,418 @@
+Okay, let's see. The user wants me to find an improved upper bound for the Erdős minimum overlap problem constant C₅. The current code they provided uses SLSQP optimization with an FFT-based cross-correlation to minimize the maximum overlap. The result after running their code reduced the bound from 0.3885 to 0.383986, but the target is 0.3808. I need to think about how to improve this further.
+
+First, I should understand why the current approach might not be sufficient. The SLSQP method might be getting stuck in local minima, especially since the problem is non-convex. The objective function is the maximum of several cross-correlation values, which is hard to optimize directly because of the max operation. The FFT-based approach is efficient, but maybe the approximation using log-sum-exp or other smoothing techniques could help.
+
+The user mentioned using a log-sum-exp approximation of the maximum. I remember that the max function can be approximated with a smooth function using the log-sum-exp trick. That way, instead of optimizing the max directly, I can use a differentiable approximation which might make the optimization easier. So maybe using that could help avoid local minima.
+
+Another thing is the discretization. The current setup uses n_points=42. Maybe increasing the number of points could allow for more precise control over the function h(x), leading to a better bound. However, the user wants to keep the number of points as low as possible, preferably under 1k, and the code needs to run within 1200 seconds. So maybe a moderate increase in n_points could help without causing too much runtime issues. For example, using 100 or 200 points might be feasible.
+
+Also, the problem mentions that successful constructions often have equioscillating configurations where many shifts attain nearly the same maximum. So maybe the current construction isn't fully utilizing that property. If I can find a way to create a h(x) that is more symmetric and has more points where the overlap is balanced, that could lead to a lower maximum overlap.
+
+The user also suggests considering active-set Newton or trust-region methods for final refinement. The SLSQP method might not be the best for those final steps. Maybe after a rough optimization with a global method, switch to a more precise local method.
+
+Another thought: the current code uses a fixed initial_h_values. Maybe starting with different initializations could help find better optima. For example, if the initial construction is symmetric, perhaps breaking that symmetry might allow for a better solution. Or using a different starting point altogether, like a random initialization or a different known construction.
+
+Also, the constraints need to be handled properly. The integral constraint is that the sum of h must be n_points / 2. The current code uses an equality constraint, which is correct. However, during optimization, the bounds on each h[i] are between 0 and 1, which is also correct.
+
+The FFT-based cross-correlation might have some issues with precision. Let me check: the cross-correlation is calculated as the real part of the FFT product. But the max is then multiplied by dx. Is there a way to compute this more accurately? Maybe using scipy.signal.correlate with mode='full' instead of FFT? Hmm, but for large n_points, FFT is faster. However, maybe the FFT approach introduces some numerical errors, especially for the max calculation.
+
+Alternatively, using a log-sum-exp approximation of the max function. Let me think. The log-sum-exp function can approximate the max of several values. For example, for a set of values y_i, the log-sum-exp is (1/ε) log( sum exp( ε y_i ) ), which approaches the max as ε → 0. By choosing a small ε, we can approximate the max with a smooth function. This smooth approximation can be used in the objective function, making it differentiable and easier to optimize with gradient-based methods.
+
+So, modifying the objective function to use this approximation. Let's say instead of taking the max of all cross-correlation values, I take the log-sum-exp of them, with a small epsilon. Then, the objective becomes smooth, and I can use gradient-based optimization more effectively. Also, this might help the optimizer avoid some plateaus.
+
+Another thing is the use of different optimization algorithms. The current code uses SLSQP, but maybe using a different method like BFGS or L-BFGS-B with bounds could be better. Or, perhaps a combination of global search methods (like differential evolution) followed by local refinement.
+
+But since the problem says to use the given initial_h_values, perhaps starting from that and improving it with a better optimization strategy.
+
+Let me outline a plan:
+
+1. Use a log-sum-exp approximation of the max function in the objective to make it smooth and differentiable.
+2. Use a more advanced optimization algorithm, perhaps with a combination of global and local steps.
+3. Consider increasing the number of points (n_points) to better approximate the continuous function, but keeping it under 1k.
+4. Use the FFT-based cross-correlation but check if there's a way to compute it more accurately or with more precision.
+5. Implement an active-set method or other local optimization for the final refinements.
+6. Try different initializations or perturbations of the current construction to escape local minima.
+
+Let me think about implementing the log-sum-exp approximation. Suppose we have the cross-correlation values for all shifts. Let's say we have a list of cross-correlation values called corr_values. Then, the approximate objective would be (1/ε) * log( sum( exp( ε * corr_values )) ) * dx. Choosing a small ε, like 1e-3, to balance between the approximation and smoothness. This would make the objective smooth, allowing gradient-based optimizations to proceed more effectively.
+
+However, in the current code, the objective is the max of the cross-correlation values. By approximating this with log-sum-exp, the gradient can be computed analytically, which might help the optimizer converge better.
+
+Another point: the current code uses the FFT to compute the cross-correlation. But for the log-sum-exp approach, the cross-correlation values are needed for all shifts. Maybe the FFT approach can be used to compute them efficiently, then apply the log-sum-exp to the max.
+
+So, let's adjust the objective function. Let me think of how to compute the cross-correlation. For a given h, compute the cross-correlation with 1 - h for all shifts. Then, take the maximum of those values. The log-sum-exp would replace the max with a smooth function.
+
+Therefore, modifying the objective function to use this approximation. Let me try to code that. For example:
+
+def objective(h):
+    one_minus_h = 1.0 - h
+    n = len(h)
+    n_fft = 2 * n - 1
+
+    H = np.fft.fft(h, n_fft)
+    one_minus_H = np.fft.fft(one_minus_h, n_fft)
+    corr_fft = np.fft.ifft(H * np.conj(one_minus_H))
+    corr = np.real(corr_fft)
+    # Now, corr has n_fft elements, but the valid cross-correlation has n_fft - n + 1 elements?
+    # Wait, the cross-correlation of two vectors of length n has 2n-1 points. But the valid shifts are from -n+1 to n-1. However, in the code, the max is taken over all these shifts. But in the calculation, the corr array has n_fft elements, which would be 2n-1. So the corr array includes all the cross-correlation values. But the code takes the max of corr, then multiplies by dx.
+
+    # To approximate max(corr) with log-sum-exp, we can take:
+    epsilon = 1e-3
+    exp_values = np.exp(epsilon * corr)
+    sum_exp = np.sum(exp_values)
+    approx_max = (1/epsilon) * np.log(sum_exp)
+    return approx_max * dx
+
+But then, what about the shifts? Wait, the corr array includes all the cross-correlation values. So the maximum over all shifts is the max of corr. The log-sum-exp approximation would be (1/ε) log( sum exp( ε * corr )).
+
+But in the code, the original objective is max(corr) * dx. The log-sum-exp approximation is an approximation of this max function. So replacing the max with this smooth function allows the optimization to proceed with gradients.
+
+This approach could allow for better convergence because the objective is smooth and differentiable. However, the value of ε needs to be chosen carefully. A small ε would make the approximation better but could lead to numerical issues. For example, if ε is too small, the sum_exp might be dominated by the largest term, leading to numerical instability. But since the max is the dominant term, using a small ε could be okay. However, during optimization, the gradient would be approximated as the sum_exp * (corr - max_corr) / sum_exp, which would be close to the gradient of the max function.
+
+But how to compute the gradient of this new objective function? Since the objective is a function of h, and the cross-correlation is a function of h, the gradient would need to be calculated using the chain rule.
+
+Alternatively, maybe using automatic differentiation with the log-sum-exp term. However, in the code, the user is using scipy.optimize.minimize, which can handle gradients if provided. But with the current setup, the code would need to compute the gradient of the approximated objective.
+
+Alternatively, maybe this is more complex. Let me think: the cross-correlation can be written as a linear operator, and the log-sum-exp of its values is a function that can be differentiated. However, calculating this gradient might be non-trivial. Perhaps using a numerical gradient is easier, but that could be computationally expensive.
+
+Alternatively, maybe the user is okay with a small approximation and using the log-sum-exp as a smoothed version of the max, even if the gradient is not exact. However, the optimization algorithm might work better with a smoother objective.
+
+But perhaps the original code uses the max function, which is the true objective. So, the current code is optimizing the true maximum. However, the user's code is using a modified objective to compute the cross-correlation via FFT and then taking the max. So maybe that's correct.
+
+Wait, in the current code, the corr array is computed, and then the maximum of corr is taken, multiplied by dx. That's correct. But the problem is that optimizing this max is difficult because of the non-differentiable nature. So using the log-sum-exp trick to approximate the max allows the use of gradient-based optimization more effectively.
+
+Therefore, modifying the objective function to use this approximation could help.
+
+Another idea: since the current code uses SLSQP with equality constraint and bounds, the convergence might be slow or stuck in local minima. Perhaps using a different optimization method, such as a genetic algorithm or differential evolution for global search, followed by local refinement with SLSQP.
+
+But the problem has a time budget of 1200 seconds. For a genetic algorithm, it might take too long. However, maybe a combination of a few global steps with stochastic methods and then refining with local steps.
+
+Alternatively, using a different optimization library. For example, using the COBYLA method, which doesn't require gradients and can handle bounds. However, the COBYLA method might be slower than SLSQP.
+
+But perhaps the current code's SLSQP is not sufficient because the objective is non-smooth. Using the log-sum-exp smooth approximation could make the objective smooth, and then using a gradient-based method like L-BFGS-B or BFGS might converge better.
+
+Another point: the initial_h_values is given. Maybe trying a different starting point could help. For example, starting with a more symmetric function or a different configuration that might lead to a better solution.
+
+Another thought: the current code uses a fixed n_points (42 samples). Maybe increasing the n_points to, say, 100 or 200 could allow for better resolution. However, more points mean more variables in the optimization, which could slow down the process. But with a budget of 1200 seconds, perhaps it's manageable.
+
+Let me check the current code. The initial_h_values has 42 points. If we increase n_points to 100, the number of variables doubles, but the time per iteration might not double because the FFT computation scales with O(n log n). However, the optimization might take longer per iteration. Maybe the user should start with the current n_points and try to improve it, then perhaps try higher if time allows.
+
+Another aspect is the discretization. The current code uses a uniform grid. What if the function h(x) is better approximated with a non-uniform grid? That might complicate things, but maybe for the purposes of this problem, a uniform grid is sufficient.
+
+Another idea: the cross-correlation for shifts k=0 to k=2. The integral over x of h(x)(1 - h(x+k)) dx. Wait, the original problem defines C_5 as the maximum over k of the integral. But how many k's are considered? For the interval [0, 2], the shifts k can range from -2 to 2. But in the code, they compute the cross-correlation in full mode, which would give all possible shifts. However, the maximum overlap is over all k in the real line, but due to the periodicity of the problem? Or perhaps the code is considering shifts k in the range of the integral.
+
+But the code uses the full mode of the cross-correlation, which gives the cross-correlation for all possible shifts. Then taking the maximum of those values. So it's correct.
+
+Wait, but the cross-correlation of h and 1 - h would compute for all lags. The maximum of those is the maximum value of the integral for any shift k. So that part is correct.
+
+So, the code is correctly computing the maximum overlap integral. But the problem is that the optimization is challenging because of the non-smooth max function.
+
+So, going back to the log-sum-exp idea. Let me try to implement that. But how to compute the gradient of the log-sum-exp approximation.
+
+Alternatively, maybe using the fact that the cross-correlation can be expressed as the integral, and find a way to compute the gradient of the max.
+
+Alternatively, perhaps using an analytical approach to compute the gradient of the approximated objective. Let me think: the log-sum-exp function is differentiable, so if we can compute the gradient with respect to h, we can use it in the optimization.
+
+But since the cross-correlation is computed via FFT, which is a linear operator, the gradient can be computed as follows:
+
+The objective is approx_max = (1/ε) * log( sum exp(ε * corr )).
+
+The gradient of this with respect to h would involve the gradient of corr with respect to h, multiplied by the gradient of the approx_max with respect to corr.
+
+But the cross-correlation corr is a linear function of h. Because the cross-correlation of h and 1 - h can be written as:
+
+corr(k) = ∫ h(x) (1 - h(x + k)) dx.
+
+But for a fixed k, this is a function of h. However, when we compute the cross-correlation via FFT, it's the convolution of h with the reversed version of 1 - h. But since h is real, the FFT-based cross-correlation gives the correct values.
+
+But the derivative of corr with respect to h would be the derivative of the cross-correlation. Since the cross-correlation is linear in h (if we consider the function of h and 1 - h), the derivative can be calculated.
+
+Alternatively, since the cross-correlation is computed via the FFT, the gradient of corr with respect to h can be found using the derivative of the FFT. However, this might be complicated. Instead, maybe using the fact that the cross-correlation is a linear operator, and the gradient of the approximated objective can be computed using the chain rule.
+
+This is getting complex, maybe better to proceed with the initial plan of using the log-sum-exp approximation and compute the gradient numerically, or perhaps use the analytical gradients.
+
+Alternatively, since the code uses scipy.optimize.minimize, which can compute the Jacobian if provided, but in the current code, the gradient is not computed. So, perhaps using a method that requires gradients, like BFGS, with a numerical gradient.
+
+But in the current code, the 'SLSQP' method uses the objective function and can use gradients if provided. So, if we can compute the gradient of the objective (the max corr) with respect to h, then we can pass it to the optimizer.
+
+However, the max function is not smooth, so the gradient is not continuous. But the log-sum-exp approach allows for smooth gradients. So, perhaps the best approach is to use the log-sum-exp approximation, compute its gradient, and pass that to the optimizer.
+
+But how to compute the gradient of the approximated objective with respect to h? Let's think:
+
+Let me denote the cross-correlation values as c_i, for i in 0..n_fft-1.
+
+The approximated objective is (1/ε) log( sum exp(ε c_i )) dx.
+
+The derivative of this with respect to h is:
+
+d( (1/ε) log( sum_exp ) ) / dh = (1/ε) * ( (sum_exp) / sum_exp ) * (sum exp(ε c_i) * d(c_i)/dh ) ?
+
+Wait, let's compute the derivative. Let's denote:
+
+approx_max = (1/ε) * ln(S), where S = sum exp(ε c_i).
+
+Then, the derivative of approx_max with respect to c_i is (1/ε) * (exp(ε c_i) / S) * ε = exp(ε c_i) / S = (exp(ε c_i)) / sum exp(ε c_i).
+
+Then, the derivative with respect to h of approx_max is the sum over i of (d(approx_max)/dc_i) * (dc_i/dh).
+
+But since the cross-correlation c_i is a linear function of h (since the cross-correlation is linear in h), the derivative dc_i/dh is the same for all shifts. Wait, no: the cross-correlation c_i for each shift i is a linear function of h. For example, if we have h(x), then the cross-correlation for shift k is ∫ h(x) (1 - h(x + k)) dx. However, when we take the derivative with respect to h at a particular point x, it's more complex because it's an integral over x.
+
+Alternatively, perhaps we can think of the cross-correlation as a convolution. Let's denote f = h, g = 1 - h. The cross-correlation of f and g is f * g, where * denotes convolution. The derivative of the cross-correlation with respect to f is the convolution of the derivative of f with g, plus ...? Wait, the cross-correlation is the convolution of f and the reversed g. Since g is 1 - h, which is a function of h. So, the cross-correlation is f * (reversed g). The derivative of this with respect to h is the convolution of the derivative of f (which is the derivative of h) with reversed g, plus the convolution of f with the derivative of reversed g. But this is getting complicated.
+
+Alternatively, since the cross-correlation is computed as the FFT of h times the conjugate of the FFT of g. So, the cross-correlation in the frequency domain is H * G*. Then, the inverse FFT gives the cross-correlation in the time domain. Therefore, the derivative of the cross-correlation with respect to h is the inverse FFT of the derivative of H * G* with respect to H, which is the inverse FFT of G* (since the derivative of H * G* with respect to H is G*), but this is assuming G is a function of h, which is unchanging for the purposes of the derivative. Wait, no: because g = 1 - h, so G depends on h. So when taking the derivative of the cross-correlation with respect to h, we need to account for both the derivative of H with respect to h and the derivative of G with respect to h.
+
+But this might be complex to compute. Therefore, perhaps using a numerical gradient would be more practical, but that could be computationally expensive.
+
+Alternatively, maybe use the fact that the cross-correlation is linear in h, and the log-sum-exp function is smooth, leading to an overall smooth function, allowing for the use of gradient-based methods with approximate gradients.
+
+But given the time constraints, perhaps the best approach is to proceed with the log-sum-exp approximation and use the current optimization method with a modified objective function. Let me outline the steps:
+
+1. Modify the objective function to use log-sum-exp approximation instead of max.
+2. Use the same SLSQP method, but with a better ε value.
+3. Perhaps increase the number of points to allow for better optimization.
+4. Try different initializations (like perturb the initial_h_values) to escape local minima.
+5. Use more sophisticated optimization methods, like combining global and local steps.
+
+Alternatively, given the current code's results, perhaps try using a different optimization algorithm. For example, the Nelder-Mead simplex method is derivative-free and could explore the search space better, but might be slower.
+
+But considering the time budget, it's better to try to optimize the existing code. Let me try implementing the log-sum-exp approach and see if that helps.
+
+Another thing: the current code uses a fixed n_points (42). Maybe increasing n_points to 100 would allow for a better approximation. Let's suppose the user is allowed to choose the n_points. However, the problem says "Smaller sequences with less than 1k samples are preferred - they are faster to optimize and evaluate." So using a higher n_points would take longer, but maybe it's worth trying for better accuracy.
+
+Let me also recall that the target is to get to C₅ ≤ 0.3808, which is a 0.003 decrease from the current 0.383986. That's a significant improvement, so the current code's approach may need to be more effective.
+
+Another idea: the current code uses the FFT-based cross-correlation. However, the cross-correlation for all lags can be computed as:
+
+corr = np.correlate(h, 1 - h, mode='full')
+
+But the code uses FFT for this. However, for the purposes of computing the maximum value, maybe using the direct computation via np.correlate is more accurate? Well, the FFT method is O(n log n), while the direct method is O(n^2). For small n_points, this might be manageable. For example, with n_points=100, it's 100^2 = 10,000 operations, which is acceptable. For n=200, it's 40,000 operations. So for the purposes of optimization, using the direct method could be more accurate and allow for better handling of the max.
+
+Wait, the current code uses FFT for FFT-based cross-correlation. But the direct computation might give more precise results. So maybe changing the code to compute the cross-correlation via np.correlate instead of using FFT could help reduce numerical errors, especially for small n_points.
+
+But for the optimization purposes, the exact value might not matter as much as the relative max. However, using more accurate computation might help the optimization process.
+
+So, modifying the objective function to compute corr using np.correlate, then taking the max corr, and multiplying by dx.
+
+Wait, let's test this. For example, in the current code, they compute:
+
+corr_fft = np.fft.ifft(H * np.conj(one_minus_H))
+corr = np.real(corr_fft)
+
+But this gives the cross-correlation. However, when using np.correlate, it's possible that the values are the same but computed with different methods. Maybe using the direct method would be faster for small n_points and more accurate.
+
+Let me rewrite the objective function to compute the cross-correlation using the direct method. For example:
+
+def objective(h):
+    one_minus_h = 1.0 - h
+    corr = np.correlate(h, one_minus_h, mode='full')
+    max_corr = np.max(corr)
+    return max_corr * dx
+
+But what is the length of corr? For the full mode, the length is 2n - 1. So for n_points=42, it's 83 elements. Taking the max of these would be correct.
+
+However, this would be more accurate and might help the optimization, as the FFT-based approach might introduce some errors due to floating-point precision.
+
+So, replacing the FFT-based calculation with the direct np.correlate method could be better. However, for larger n_points, the direct method might be slower. But given the time constraints, this is worth trying.
+
+Another idea: the current code uses the 'SLSQP' method. Maybe using a different method like 'COBYLA' or 'L-BFGS-B' could help. For example, 'L-BFGS-B' can handle bounds and might converge faster.
+
+But without knowing the exact gradient, using a gradient-free method like 'COBYLA' could work. However, it's slower.
+
+But since the user already has an initial construction, and the objective is to find a better bound, perhaps combining both approaches: using the direct np.correlate method, and then using a more advanced optimization algorithm with a better initial guess.
+
+Putting this all together, here's a revised plan:
+
+1. Use np.correlate to compute the cross-correlation directly instead of FFT for better accuracy.
+2. Use the log-sum-exp approximation of the max function to make the objective smooth and differentiable.
+3. Use a gradient-based optimization method, such as BFGS or L-BFGS-B with analytical gradients (if possible).
+4. Increase n_points slightly to allow for better resolution.
+5. Try different initializations or perturbations of the initial_h_values to escape local optima.
+6. Use the current seed and budget to run the optimization.
+
+But given the time constraints, let's focus on implementing the log-sum-exp approximation and using a more effective optimization algorithm.
+
+So, modifying the objective function:
+
+def objective(h):
+    one_minus_h = 1.0 - h
+    corr = np.correlate(h, one_minus_h, mode='full')
+    # Approximate max(corr) with log-sum-exp
+    epsilon = 1e-3
+    exp_values = np.exp(epsilon * corr)
+    sum_exp = np.sum(exp_values)
+    approx_max = (1/epsilon) * np.log(sum_exp)
+    return approx_max * dx
+
+This would replace the max with the smooth approximation. Then, the derivative of this objective with respect to h can be computed analytically.
+
+But how? Well, since thecross-correlation is linear in h, the derivative of the cross-correlation with respect to h is the same as the convolution kernel. However, this is getting complex. Alternatively, the gradient can be computed numerically using finite differences. But in the scipy.optimize.minimize function, if the gradient is not provided, the algorithm will compute it numerically, which could be slow.
+
+Therefore, to speed up, it's better to compute the gradient analytically. But how?
+
+Alternatively, if the user uses the 'BFGS' method with a gradient provided, then the gradient can be computed as the derivative of the log-sum-exp approximation. However, without knowing the analytical form, it's difficult.
+
+Given the time constraints, perhaps the best way is to proceed with the log-sum-exp approach and use the numerical gradient.
+
+Another point: the current code's initial_h_values might be symmetric. Breaking the symmetry by introducing small perturbations might lead to better solutions.
+
+So, the revised code would:
+
+- Use direct cross-correlation (np.correlate)
+- Use log-sum-exp approximation for the max
+- Use a more efficient optimization method like L-BFGS-B with bounds
+- Perturb the initial_h_values slightly to escape local minima
+
+But I need to code this.
+
+Another thing to consider: the user's code may have the initial_h_values as a global variable. Maybe starting with the provided initial_h_values and then perturbing it slightly.
+
+So, in the run function, after getting the initial_h_values, we could perturb them slightly, for example, by adding small noise to each sample.
+
+But the user says "You may want to start your search from the current construction..." which suggests that the initial_h_values is the starting point.
+
+Another idea: combine multiple local optima. For example, run several optimizations with different perturbations of the initial_h_values, and select the best one. But this may be computationally expensive.
+
+In summary, here's what I'll implement:
+
+Modify the objective function to use the direct cross-correlation and log-sum-exp approximation. Use L-BFGS-B with bounds and a numerical gradient. Increase n_points to 100 for better resolution. Perturb the initial_h_values slightly if needed.
+
+But how to handle the gradient? Since the objective is smooth, the numerical gradient can be computed, so using the 'BFGS' method with the 'finite_diff' option. Or, using the 'L-BFGS-B' method with the gradient provided.
+
+However, since the gradient calculation is complex, and the time is limited, perhaps proceed with the log-sum-exp approximation and use the numerical gradient.
+
+Let me proceed to draft the code.
+
+The revised code would look something like this:
+
+import numpy as np
+from scipy.optimize import minimize
+
+def run(seed=42, budget_s=1200, **kwargs):
+    global initial_h_values
+    h_initial = initial_h_values
+
+    n_points = len(h_initial)
+    dx = 2.0 / n_points
+
+    # Objective function with log-sum-exp approximation
+    def objective(h):
+        one_minus_h = 1.0 - h
+        corr = np.correlate(h, one_minus_h, mode='full')
+        # Approximate max with log-sum-exp
+        epsilon = 1e-3
+        exp_values = np.exp(epsilon * corr)
+        sum_exp = np.sum(exp_values)
+        approx_max = (1 / epsilon) * np.log(sum_exp)
+        return approx_max * dx
+
+    # Equality constraint
+    def constraint(h):
+        return np.sum(h) - n_points / 2
+
+    bounds = [(0.0, 1.0) for _ in range(n_points)]
+
+    # Optimization settings
+    result = minimize(
+        fun=objective,
+        x0=h_initial,
+        method='L-BFGS-B',
+        bounds=bounds,
+        constraints=[{'type': 'eq', 'fun': constraint}],
+        options={
+            'ftol': 1e-10,
+            'gtol': 1e-10,
+            'maxiter': 1000,
+            'disp': False
+        }
+    )
+
+    optimal_h = result.x
+    c5_bound = objective(optimal_h)
+
+    return optimal_h, c5_bound, n_points
+
+But this code uses the direct cross-correlation and log-sum-exp. However, the initial_h_values may be too small in resolution. Let's try increasing n_points. For example, set n_points to 100. But then the initial_h_values must be extended or modified. Wait, the initial_h_values is provided by the user's code, which has len(initial_h_values) = 42. If we want to use n_points=100, perhaps we need to start with a different initial_h_values. However, the user says "You may want to start your search from the current construction, which you can access through the `initial_h_values` global variable (n=42 samples)."
+
+So, if the user wants to increase n_points, they may need to generate a new initial_h_values for 100 samples. But the initial_h_values provided is for 42 samples. Therefore, perhaps the best approach is to use the given initial_h_values and try to optimize it, possibly with higher n_points.
+
+Alternatively, if the initial_h_values is for 42 points, and the user wants to increase the n_points to 100, they must generate a new initial guess. However, without knowing the exact form of the initial_h_values, it's hard to say. Assuming that the initial_h_values is a valid construction for 42 points, perhaps it's better to keep n_points=42 and use the log-sum-exp and better optimization method.
+
+But the user's previous code used SLSQP with the FFT method and got a result of 0.383986. By using the log-sum-exp approximation and L-BFGS-B, perhaps the result can be improved.
+
+Another possible optimization is to use a different epsilon value. For example, try epsilon=1e-2 or 1e-4 to see which gives better results.
+
+Also, the current code's objective function uses the direct cross-correlation, which is more accurate but slower for large n_points. For n_points=42, this is manageable.
+
+Putting it all together, the code should:
+
+- Use the direct cross-correlation to compute the values.
+- Use the log-sum-exp approximation to smooth the maximum.
+- Optimize using a better method like L-BFGS-B.
+
+This should help in finding a better local minimum, which might be closer to the global minimum.
+
+Additionally, perturbing the initial_h_values could help. For example, adding small random noise to the initial guess.
+
+But given the seed is fixed, adding noise might not be ideal. However, for the purpose of escaping local minima, sometimes introducing randomness helps.
+
+But with the seed fixed, any randomness should be controlled. Alternatively, the user can provide different initializations, but the code must use the initial_h_values provided.
+
+In conclusion, the key modifications to the original code would be:
+
+1. Replace FFT-based cross-correlation with direct computation using np.correlate.
+2. Approximate the max with log-sum-exp to make the objective smooth.
+3. Use a more effective optimization method like L-BFGS-B.
+4. Possibly perturb the initial_h_values slightly (if allowed) or use a different starting point.
+
+This should lead to a better C₅ bound.
+</think>
+
+```python
+import numpy as np
+from scipy.optimize import minimize
+from scipy.signal import correlate
+
+def run(seed=42, budget_s=1200, **kwargs):
+    global initial_h_values
+    h_initial = initial_h_values
+    
+    n_points = len(h_initial)
+    dx = 2.0 / n_points
+    
+    # Objective function with log-sum-exp approximation
+    def objective(h):
+        one_minus_h = 1.0 - h
+        corr = correlate(h, one_minus_h, mode='full')
+        # Approximate max with log-sum-exp
+        epsilon = 1e-3
+        exp_values = np.exp(epsilon * corr)
+        sum_exp = np.sum(exp_values)
+        approx_max = (1 / epsilon) * np.log(sum_exp)
+        return approx_max * dx
+    
+    # Equality constraint
+    def constraint(h):
+        return np.sum(h) - n_points / 2
+    
+    bounds = [(0.0, 1.0) for _ in range(n_points)]
+    
+    # Optimization settings with increased tolerance and iterations
+    result = minimize(
+        fun=objective,
+        x0=h_initial,
+        method='L-BFGS-B',
+        bounds=bounds,
+        constraints=[{'type': 'eq', 'fun': constraint}],
+        options={
+            'ftol': 1e-10,
+            'gtol': 1e-10,
+            'maxiter': 800,
+            'disp': False,
+            'eps': 1e-8
+        }
+    )
+    
+    optimal_h = result.x
+    c5_bound = objective(optimal_h)
+    
+    return optimal_h, c5_bound, n_points
+```

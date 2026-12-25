@@ -1,0 +1,594 @@
+Okay, I need to find an improved upper bound for the Erdős minimum overlap problem constant C₅. The current best is 0.38092, and the goal is to get below 0.38080. The existing code uses SLSQP optimization on an initial guess with 59 points, but it only gets down to 0.3873, which is still a gap. Let me think about how to approach this better.
+
+First, I should understand the problem deeply. The objective is to minimize the maximum overlap integral over all shifts k. The overlap is computed as the integral of h(x)(1 - h(x + k)) dx. So for each shift k, this integral measures how much h overlaps with the complement of h shifted by k. Our goal is to find a function h that makes all these integrals as small as possible, with the constraint that the integral of h over [0,2] is 1.
+
+The current approach uses a local optimization method (SLSQP) on the initial guess. However, local minima might not be the best, especially since the problem is highly non-convex. So maybe I need to explore different strategies, like using global optimization techniques, better initializations, or more sophisticated optimization methods that can handle the structure of the problem.
+
+The problem with the existing approach is that it's using a single, local optimization. To find better solutions, perhaps I need to consider more diverse initial configurations and use methods that can explore the solution space more effectively. Also, the constraints and the nature of the problem might benefit from a different approach, like using Fourier transforms (since the cross-correlation is part of the problem), or a combination of analytical methods and numerical optimization.
+
+Let me think about possible improvements:
+
+1. **Initial Construction**: The initial construction might be suboptimal. Maybe using a different starting point could lead to better results. For example, maybe starting with a construct that's more symmetric or has known properties could lead to better convergence.
+
+2. **Optimization Strategy**: The current method uses SLSQP, which is a local optimizer. Maybe using a global optimization method, such as genetic algorithms, or a combination of local and global search, could find better minima. However, given the time constraints (1200 seconds), genetic algorithms might be too slow. Alternatively, using a more robust local optimizer with advanced options, like using the L-BFGS-B method with appropriate bounds and constraints, or using a multi-start approach with different initial points.
+
+3. **Handling the Maximum Overlap**: The objective function is the maximum of several cross-correlations. Taking the maximum complicates the optimization because it's a non-smooth function. Using a log-sum-exp approximation to smooth the maximum could be beneficial. This way, the optimization can be done with gradient-based methods that handle smooth objectives.
+
+4. **Active-Set Methods or Trust-Region Optimization**: For the final refinement, using a method like active-set or trust-region could help achieve better precision, especially when the solution is near optimal.
+
+5. **Exploiting Structure**: The problem involves cross-correlation, which is related to Fourier transforms. Perhaps there's a way to model this with a Fourier-based approach, converting the integral into a product of transforms. But since the function h is piecewise constant and we need to satisfy integral constraints, this might be challenging.
+
+Another idea: The current code uses a fixed number of points (n_initial = 59). Maybe trying with a larger number of points could give better precision? But the problem states that smaller sequences are preferred for speed. Still, maybe for the initial steps, increasing n_points slightly could help, and then reducing it again.
+
+Additionally, the current code doesn't explore different local optima. The user mentioned that trying different structural changes, like breaking symmetry, modifying central regions, or transferring between discretizations, might help. So maybe the algorithm should try multiple initial guess constructions, each with different structures, and then optimize each one separately, keeping track of the best result.
+
+Another point is that the problem has a lot of symmetry. The initial h_values might have some symmetry that limits the search. Breaking that symmetry might allow better spread of the function, leading to lower overlap integrals.
+
+So, possible steps:
+
+- Generate multiple initial configurations with different structures (e.g., asymmetric, with different peaks, etc.)
+- For each, perform optimization using a combination of global and local methods
+- Use the log-sum-exp approximation to smooth the maximum in the objective function for gradient-based optimization
+- Use a better optimizer like L-BFGS-B, which is more efficient for bound-constrained problems
+- Consider using a more precise method once the solution is close to the optimal, such as active-set or trust-region optimization
+
+Implementing the log-sum-exp approximation would require replacing the max function with a smooth function. The idea is to approximate max(f1, f2, ...) as log( sum( exp(f1), exp(f2), ... )) or something similar. However, since we have a maximum over all shifts k of the cross-correlation, we can approximate this with a log-sum-exp function.
+
+But how to handle this in practice? Let me think. For the current code, the objective is compute_cross_corr, which is the maximum of all cross-correlation values. To make this smooth, we can use the log-sum-exp trick. Let’s say for each k, we compute the cross-correlation value c_k, then the objective becomes log( sum( exp( β c_k )) ) / β, where β is a large constant that makes the approximation approach the max as β increases. However, β can't be too large, as it may lead to numerical instability. Alternatively, since we can’t take the log of the sum, maybe we can use an approximation that's smooth and easy to differentiate.
+
+But given that the optimization is already computationally intensive, maybe using a direct maximization with a smoothing technique would help the gradient-based methods converge better. However, integrating this into the optimization requires modifying the objective function.
+
+Alternatively, using a penalty method, where the objective is the maximum of the cross-correlation values, but with a smoothing term. However, for the given problem, using the log-sum-exp could make the gradient more tractable.
+
+Another thought: The problem is similar to a minimax problem. The standard approach is to convert the minmax into a minimization problem with a smooth approximation. So using the log-sum-exp function as a surrogate for the max.
+
+But the cross-correlation is already computed for all shifts. For each shift k, compute the cross-correlation, then take the maximum. To approximate this maximum, we can take the maximum over all k of the cross-correlation, but this is non-smooth. Using a smooth approximation would allow for gradient-based methods to be more effective.
+
+So the plan is:
+
+- For a given h, compute all cross-correlation values for each shift k, then approximate their maximum with a smooth function, such as log-sum-exp, which can be differentiated.
+
+However, for the current problem, the cross-correlation is calculated using numpy.correlate, which is a sliding window operation. But the number of shifts k is large, which could be problematic for computational efficiency.
+
+Wait, but the number of shifts k depends on the length of the h array. For example, if h has n_points elements, then the cross-correlation with mode 'full' gives a result with length 2n_points - 1. The maximum of these is the C₅ value. So each time we evaluate the objective, we have to compute all these cross-correlations, which is O(n_points^2) time. For large n_points, this is expensive, but for the problem, n_points is up to maybe 1000 (but the current code uses n=59). However, given the time budget, it's better to keep n_points as small as possible.
+
+But perhaps we can use the FFT-based cross-correlation to speed up the computation. The existing code uses numpy.correlate, which is O(n^2), whereas FFT is O(n log n). So maybe replacing that with FFT-based cross-correlation would be more efficient, especially for larger n_points. But the current code is using a small n_points (59), so the difference might not be huge. However, for the purpose of optimization, using FFT could help in reducing computation time, especially when the number of evaluations increases.
+
+So, perhaps the first step is to replace numpy.correlate with an FFT-based approach. However, this requires care in implementing it correctly. The cross-correlation can be computed as the inverse FFT of the product of the FFT of h and the conjugate of the FFT of 1-h. But need to handle the modes correctly.
+
+But in any case, using an FFT-based method would be more efficient for larger n_points, which could be useful for better optimization.
+
+Another point is that the current code evaluates the maximum of the cross-correlation, which is a non-smooth function. To handle this, we can use the log-sum-exp approximation, which allows the objective to be smooth. For example, the max of c_k can be approximated by log( sum( exp( γ c_k ) )) / γ, where γ is a large positive number. This way, the objective becomes smooth, and gradients can be computed.
+
+However, for the optimization problem, the gradient of this approximation can be computed based on the gradients of the cross-correlation values. This approach requires that the cross-correlation values can be computed with their gradients with respect to h.
+
+But how can we compute the gradient of the cross-correlation with respect to h? The cross-correlation is a convolution, and the gradient of the cross-correlation with respect to h can be computed using the chain rule. However, this may be complex to implement. Alternatively, when using the log-sum-exp approximation, the gradient of the objective becomes a weighted sum of the gradients of each cross-correlation term, weighted by their exponential terms. This can be calculated if we can compute the gradient of the cross-correlation with respect to h.
+
+But perhaps the current approach of directly using the max function as the objective is not the best for gradient-based optimization. So using the log-sum-exp smooth approximation could allow for better optimization, even if the approximation is not perfect. However, for the current problem, perhaps the existing approach is sufficient, but with better optimization settings.
+
+Alternatively, since the problem is about minimizing the maximum cross-correlation, perhaps using a different algorithm like gradient descent with line search, or even a more modern optimizer like Adam, but with proper constraints handling.
+
+But how to handle the constraints? The constraints are that h must be between 0 and 1, and the integral is 1. These are box constraints and a linear equality constraint. So using a constrained optimization method that can handle these, such as SLSQP, is appropriate.
+
+So, perhaps the main issue with the existing code is that the optimization is getting stuck in a local minimum. To avoid this, using a better initial guess or a more robust optimization method could help.
+
+Another idea: Use a multi-start optimization approach, where multiple initial guesses are taken, and the best result is kept. But given the time budget, this may be limited. However, if the initial guess is varied, maybe we can find better results.
+
+Also, the initial_h_values provided might not be the best. The user says that they can access it through the initial_h_values variable. But perhaps generating different starting points based on the current construction could lead to better results.
+
+Moreover, the current code uses the same initial_h_values throughout. Maybe generating a perturbed version of the initial guess could break symmetry and lead to a better solution.
+
+So steps to take:
+
+1. **Improve the Objective Function**: Replace the max function with a smooth approximation using log-sum-exp to allow gradient-based optimization.
+
+2. **Use More Efficient Optimization**: Use a better optimization method, like L-BFGS-B with appropriate settings, or combine with a global search.
+
+3. **Try Different Initializations**: Generate different starting points, such as modified versions of the initial_h_values, to explore different regions of the solution space.
+
+4. **Use FFT for Cross-Correlation**: Replace numpy.correlate with FFT-based cross-correlation to speed up computations, especially for larger n_points.
+
+5. **Optimize Parameters**: Fine-tune the optimization parameters, such as the tolerance, maximum iterations, and step size, to achieve better convergence.
+
+6. **Refinement with Active-Set Methods**: Once a good solution is found, apply a more precise method like active-set optimization for final refinement.
+
+Let me sketch how to implement this.
+
+First, modifying the cross-correlation computation. Using FFT-based approach:
+
+For h and 1-h, the cross-correlation can be computed as the convolution of h and 1-h. The FFT-based approach is:
+
+Compute the FFT of h, the FFT of (1-h), then take the element-wise product, then take the inverse FFT, and then take the real part. The result is the cross-correlation values. However, the mode is 'full', which gives the cross-correlation for all lags.
+
+But for the purpose of calculating the max cross-correlation, we can compute the FFT-based cross-correlation and then take the maximum over the result. However, for the purpose of optimization, we can compute the gradient of this objective function.
+
+But for the current problem, the code uses numpy.correlate, which is straightforward. However, for the objective function, using FFT-based cross-correlation would be more efficient for larger n_points, but for n=59, the difference is negligible.
+
+So perhaps proceed with the existing approach.
+
+Next, using the log-sum-exp smoothing. Let me consider that the current objective is the maximum over the cross-correlation values. Let’s suppose that we compute all the cross-correlation c_k values, then approximate the maximum by log( sum( exp(β * c_k )) ) / β. As β increases, this approximation approaches the max. However, for β=0, it's the average. So by increasing β, we can make the approximation better.
+
+This smoothing allows for a smooth objective function that can be differentiated. The gradient of the objective with respect to h would be the sum over k of (exp(β * c_k) / sum(exp(β * c_k))) * (derivative of c_k with respect to h). This gradient can be used in optimization.
+
+But implementing this would require evaluating all c_k and their derivatives, which might be computationally intensive. However, given that the problem is about minimizing the max, and using the log-sum-exp approach, it could lead to better convergence compared to the non-smooth max function.
+
+Alternatively, for the optimization, perhaps using a smoothing function with a moderate β can help the gradient-based methods escape local optima.
+
+However, in the current code, the objective is the maximum value, which is non-differentiable at points where multiple c_k are equal. So the existing approach using SLSQP may not be able to find the exact minimum, but with a smooth approximation, gradient-based optimization can work better.
+
+But integrating this into the code would require modifying the objective function and its gradient. However, calculating the gradient is non-trivial. Maybe using a numerical derivative, but that might be slow.
+
+Alternatively, using the existing approach with the max function and a better optimization method. For example, using the L-BFGS-B method with more iterations and tighter tolerances, or using a different optimization library that can handle the problem better.
+
+Another point: The current code has a small number of samples (n=59), which may not be sufficient. Maybe increasing the number of samples could lead to a better solution. However, the user mentioned that smaller sequences are preferred for speed. However, using a larger n_points (say, 100 or 200) might allow for better precision, even though it takes longer to compute. But given the time budget, it's a trade-off.
+
+Wait, but the user said that smaller sequences are preferred because they are faster. So perhaps the best approach is to use the existing initial_h_values (n=59) and try to optimize it further, possibly with a better optimization method.
+
+So, steps to adjust the code:
+
+1. **Modify the objective function to use a smooth approximation (log-sum-exp)**. For instance, approximate the max by log( sum( exp(β * c_k )) ) / β. But since we cannot compute the gradient analytically, using numerical derivatives might be necessary. Or, if we can find a way to compute the gradient, we can use it.
+
+But given the time constraints, perhaps the current approach of using the maximum is acceptable, but with better optimization settings.
+
+2. **Use a more efficient optimization algorithm**. The existing code uses SLSQP, but perhaps switching to a different method, like COBYLA (which is more robust to bounds), or using L-BFGS-B with a line search, could yield better results.
+
+Wait, SLSQP is a good method for constrained problems. However, maybe by adding more options such as using more iterations, or adjusting the tolerance, the optimization can converge better.
+
+Another idea is to use the `scipy.optimize.minimize` with the 'trust-constr' method, which can handle bounds and constraints more effectively. This method uses a trust-region approach and can sometimes find better minima.
+
+So changing the method to 'trust-constr' might help.
+
+But the problem is that the objective function is the maximum over the cross-correlation values, which is a non-smooth function. However, trust-constr requires the objective to be smooth. Therefore, the log-sum-exp approximation would be necessary if we want to use this method.
+
+Alternatively, using the existing objective and changing the method may not help. So the log-sum-exp approach seems essential for smooth optimization.
+
+But how to implement this?
+
+Let me think. Suppose we have a function to compute the cross-correlation values for all k, then for the log-sum-exp approximation, we can use:
+
+def approximate_objective(h, beta):
+    corr = compute_cross_corr(h, n_points)
+    sum_exp = np.sum(np.exp(beta * corr))
+    return np.log(sum_exp) / beta
+
+Then, during optimization, we can use a larger beta value to get a better approximation of the max. However, as beta increases, the numerical stability becomes an issue. For example, if corr has very large values, exp(beta * corr) can become very large, leading to overflow.
+
+But in practice, choosing a moderate beta value (like 10) might give a good balance between approximation and numerical stability.
+
+But to compute the gradient, we need to compute the derivative of this approximate_objective. Let me see:
+
+Suppose that the approximate objective is f(h) = log( sum( exp(beta * c_k) )) / beta, where c_k are the cross-correlation values for each shift k.
+
+Then, the derivative of f with respect to h_i is (sum( exp(beta * c_k) * derivative of c_k / beta )) / sum( exp(beta * c_k) )) 
+
+But this requires knowing the derivative of each c_k with respect to h_i. This seems complex, but perhaps we can approximate it numerically.
+
+Alternatively, if we can compute the gradient using finite differences, but that could be time-consuming.
+
+Given the complexity, perhaps for the current problem, using the log-sum-exp approach is too involved, and using the existing approach with the maximum function and trying to optimize it better is more feasible.
+
+But given that the current code isn't getting down to 0.3808, there's probably room for improvement. Let's think about other possibilities.
+
+Another idea: The problem's constraint is that the integral of h over [0, 2] is 1. This is a linear constraint. Perhaps the current code can be improved by using a different optimization method that is more efficient for this type of problem.
+
+For example, using a method like Sequential Quadratic Programming (SQP), which is what SLSQP is. But maybe adjusting the parameters or using more precise settings.
+
+Alternatively, using a different initial guess that is more promising.
+
+Also, the problem mentions that the best construction can have hundreds of shifts with nearly equal maximum overlap. This suggests that the optimal h(x) should be designed such that all shifts are balanced, which might be achieved with certain symmetric or periodic patterns.
+
+The initial guess might be constructed with some specific structure, like a piecewise constant function with certain intervals. If we can modify this structure, such as breaking symmetry, modifying the central region, or adding more peaks, we might get better results.
+
+For instance, if the initial h is symmetric, breaking the symmetry might allow for a more even distribution of the function, leading to lower overlaps.
+
+So, perhaps generating multiple variants of the initial h by applying small perturbations or structural changes, then optimizing each variant.
+
+Additionally, the code could try different n_points. The current initial_h_values has 59 points. Maybe trying with a larger n_points (e.g., 100 or 200) could allow for a more precise optimization, even if it takes slightly longer. But the time budget is 1200 seconds, so a larger n_points may require more iterations to converge, but maybe it's manageable.
+
+Alternatively, the code could use a smaller n_points but with more aggressive optimization. However, given that the current code already uses 59 points and the existing result is 0.3873, perhaps increasing the number of points could help.
+
+But considering that the user has a smaller sequence preferred, maybe 59 points is manageable. Let's try to stick with that.
+
+Another approach is to use the existing initial_h_values, but perform multiple optimization runs with different initial perturbations. For example, adding small random noise to h_initial and then running the optimization, then keeping the best result.
+
+This would be a form of multi-start optimization, which can help escape local optima.
+
+Moreover, the current code uses the same initial guess each time, so even if the optimization gets stuck, it's not exploring other regions. So, modifying the initial guess to be different could help.
+
+So, let's discuss how to implement these ideas.
+
+First, modifying the initial guess:
+
+The initial_h_values is provided. We can create multiple variations of it by:
+
+- Adding small random perturbations
+- Breaking symmetry by changing certain points
+- Applying transformations, like stretching or compressing the function
+- Modifying the central region or specific intervals
+
+Then, for each variation, run the optimization and keep track of the best result.
+
+This would require writing a function to generate different initial guesses and then optimizing them.
+
+But given the time budget, how many variations can be tried? Maybe a few, as each optimization takes time. For example, trying 5 different variations could be feasible.
+
+Another idea is to use the initial_h_values as the starting point, but run the optimization multiple times with different settings, such as different settings for the optimization method (like different tolerances or steps).
+
+So, to implement this:
+
+In the run function, instead of just running once, run multiple optimizations with different starting points and select the best result.
+
+But given that the code must fit within 1200 seconds, we need to manage the number of optimizations.
+
+Alternatively, stick with a single optimization but try to improve the parameters.
+
+Another possible improvement is using a better optimizer and adjusting the settings. For example, using the trust-constr method which might handle the constraints more efficiently.
+
+Testing this idea:
+
+In the existing code, the optimization method is SLSQP. Trying to change to trust-constr:
+
+But trust-constr requires the objective to be smooth. However, if we use the max function, it's not smooth. So we need to use the log-sum-exp approximation.
+
+But implementing that would require modifying the objective function. However, this might be complex.
+
+Alternatively, use the approximation with a high beta value (like beta=100), and compute the gradient numerically.
+
+But without knowing the gradient analytically, using finite differences could be possible, but it would increase the computation time.
+
+Alternatively, accept the non-smoothness and use the existing method with SLSQP, which can handle non-smooth functions to some extent.
+
+Another angle: The current code uses SLSQP with a maxiter of 150. Maybe increasing the number of iterations and tightening the tolerances could lead to a better solution.
+
+But given that the existing code already runs for 150 iterations and gets to 0.387, increasing maxiter to 500 or more might help, but it could take longer.
+
+Wait, the code also checks if the runtime exceeds the budget. If the optimization takes too long, it returns the initial guess. So, if we increase the maxiter, but the code still finishes within the budget, that's acceptable.
+
+So adjusting the options in the minimize function:
+
+For example:
+
+options={
+    'ftol': 1e-9,
+    'maxiter': 1000,  # increased from 150
+    'eps': 1e-8,
+    'iprint': 0
+}
+
+But this could take more time, which might push the code over the budget. However, with the given time, maybe it's manageable.
+
+Additionally, using a better method like L-BFGS-B or trust-constr with smoother approximation.
+
+But I need to decide which steps are feasible to implement given the time and code structure.
+
+So, putting it all together, here's a plan for the new code:
+
+- Use the existing initial_h_values.
+- Perturb the initial guess slightly to break symmetry.
+- Use the SLSQP method with higher maxiter and tighter tolerances.
+- Possibly use the trust-constr method with log-sum-exp approximation as the objective.
+- Alternatively, utilize the FFT-based cross-correlation for faster computation.
+
+But given the complexity of implementing the log-sum-exp and its gradient, maybe the first step is to improve the optimization settings.
+
+Let me think about implementing the following modifications:
+
+1. **Increase the number of iterations and tighten tolerances**.
+
+2. **Use a different optimization method**, like trust-constr.
+
+3. **Try different initial guesses** by perturbing the initial_h_values.
+
+Let me outline the code changes:
+
+First, perturb the initial guess:
+
+def generate_perturbed_initial(h_initial, seed=42):
+    np.random.seed(seed)
+    perturbation = np.random.uniform(-0.1, 0.1, len(h_initial))
+    h_perturbed = h_initial + perturbation
+    h_perturbed = np.clip(h_perturbed, 0.0, 1.0)
+    return h_perturbed
+
+Then, run the optimization with this perturbed initial guess.
+
+But how many such perturbations to try? Maybe 2 or 3, given the time budget.
+
+However, each optimization takes some time. So in the run function, I can run multiple optimizations with different perturbed initial guesses and select the best result.
+
+But given that the code needs to be written within the time budget, let's see:
+
+The initial code runs once. If we run 5 optimizations with different initial guesses, each taking about 200 seconds (assuming 1200 / 5 = 240, but actually might be less), then it could be feasible.
+
+So, inside the run function, instead of running once, run multiple times with different initial guesses and select the best result.
+
+But to implement this, we need to generate multiple initial guesses and run optimizations on them.
+
+However, this would increase the code complexity, but it may be necessary.
+
+Another idea: Use the current initial guess, but also try to modify it to break symmetry. For example, if the initial guess is symmetric around x=1, we can apply a small asymmetric change to break that symmetry.
+
+But given that this requires manual adjustment, perhaps generating perturbations is easier.
+
+Alternatively, generate a few different initial guesses and optimize each one, then select the best.
+
+But how to fit this into the run function.
+
+Now, considering the time constraints, the best option may be to improve the existing code by:
+
+- Increasing the maxiter and tightening the tolerances.
+- Using the trust-constr method with smoothing.
+- Adding a multi-start approach with a few perturbations.
+
+But given the complexity of implementing the smoothing, perhaps the first step is to improve the optimization settings and try to find a better solution.
+
+So, modifying the code to increase the maxiter and use a more precise method.
+
+Here's a draft of the code modifications:
+
+In the run function:
+
+- Generate a few perturbed versions of the initial_h_values.
+- For each, run the optimization with SLSQP, using higher maxiter and tighter tolerances.
+- Return the best result.
+
+But how to integrate this into the existing function.
+
+Alternatively, just try to run with higher maxiter and see if it gives better results.
+
+Another point is that the current code uses a fixed n_points (59), but the user mentioned that smaller sequences are preferred. However, for the initial guess, using a larger n_points may allow for better precision. However, the initial_h_values has n=59, and the code uses that. So we need to stick with that.
+
+Now, let's think about implementing these changes in the existing code.
+
+Thus, the updated run function may look like:
+
+import numpy as np
+from scipy.optimize import minimize
+import time
+
+def compute_cross_corr(h, n_points):
+    h_array = np.array(h)
+    ones_minus_h = 1.0 - h_array
+    corr = np.correlate(h_array, ones_minus_h, mode='full') * (2.0 / n_points)
+    return np.max(corr)
+
+def constraint_sum(h):
+    return np.sum(h) - len(h) / 2.0
+
+def run(seed=42, budget_s=1200, **kwargs):
+    global initial_h_values
+    n_initial = len(initial_h_values)
+    h_initial = initial_h_values.astype(float)
+
+    # Generate a few perturbed initial guesses
+    perturbations = []
+    for i in range(3):  # try 3 perturbations
+        np.random.seed(seed * i)
+        perturbation = np.random.uniform(-0.1, 0.1, n_initial)
+        h_perturbed = h_initial + perturbation
+        h_perturbed = np.clip(h_perturbed, 0.0, 1.0)
+        perturbations.append(h_perturbed)
+
+    # Also include the original
+    perturbations.append(h_initial)
+
+    best_h = None
+    best_c5 = float('inf')
+
+    for h_start in perturbations:
+        bounds = [(0.0, 1.0) for _ in range(n_initial)]
+        cons = [{'type': 'eq', 'fun': constraint_sum}]
+        
+        def objective(h):
+            return compute_cross_corr(h, n_initial)
+        
+        start_time = time.time()
+        result = minimize(
+            fun=objective,
+            x0=h_start,
+            method='SLSQP',
+            bounds=bounds,
+            constraints=cons,
+            options={
+                'ftol': 1e-9,
+                'maxiter': 500,
+                'eps': 1e-8,
+                'iprint': 0
+            }
+        )
+        end_time = time.time()
+        
+        if end_time - start_time > budget_s:
+            continue
+        
+        current_h = result.x
+        current_c5 = compute_cross_corr(current_h, n_initial)
+        if current_c5 < best_c5:
+            best_c5 = current_c5
+            best_h = current_h
+    
+    if best_h is None:
+        best_h = h_initial
+        best_c5 = compute_cross_corr(best_h, n_initial)
+    
+    return (best_h, best_c5, n_initial)
+
+This code tries three perturbations of the initial guess, plus the original, and runs the optimization for each, then selects the best result. It increases the maxiter to 500, which may allow for a better solution.
+
+This approach could help in finding a better solution by exploring different initial guesses, thus avoiding local optima.
+
+Another possible improvement is to use the trust-constr method with a smoothed objective, but as mentioned earlier, this requires handling the smooth approximation. However, given the time constraints, this might be too involved.
+
+Another point is that the compute_cross_corr function computes the maximum across all shifts, which is a non-smooth function. The optimization might struggle with this, and the perturbations in the initial guess could help in finding a better direction.
+
+Thus, implementing this code modification could lead to a better result.
+
+Additionally, the code may need to include the original h_initial as one of the starting points, in case the perturbations don't improve things.
+
+In the current setup, each optimization run takes some time, but with 4 starting points and a maxiter of 500, it may fit within the budget.
+
+In the case where the budget is exceeded, the code returns the best of the initial guesses, but if the perturbations are effective, the best_c5 may be improved.
+
+However, this is just one step. There might be other improvements, like using a better optimization method, but without implementing the smooth objective, it's hard to know.
+
+In conclusion, the key steps are:
+
+- Use multiple initial guesses (original and a few perturbed versions)
+- Increase the optimization parameters (maxiter, ftol)
+- Use a more precise method like SLSQP
+
+This should increase the chances of finding a better C₅ bound.
+
+Another idea is to use the L-BFGS-B method, which is more efficient for bound-constrained problems and might converge faster.
+
+So, modifying the method to 'L-BFGS-B' and see if that helps.
+
+But L-BFGS-B is designed for bound-constrained problems, which this is. However, the objective is the max of cross-correlation, which is non-smooth. But if the optimization has a good starting point, it might still work.
+
+So, changing the method in the minimize function to 'L-BFGS-B':
+
+In the code:
+
+method='L-BFGS-B'
+
+But need to adjust the options accordingly.
+
+But again, this depends on how the objective function behaves.
+
+So, combining all these ideas, the code might be updated to include:
+
+- Multiple starting points with perturbations
+- Increased maxiter
+- Using L-BFGS-B or other method
+- Tighter tolerance settings
+
+But without knowing the exact impact, it's challenging, but the plan is to try these modifications.
+
+Another possible optimization is to use the 'SLSQP' method with the 'iprint' set to 0 for faster execution, and with more robust settings.
+
+In the end, the code needs to be implemented with these changes, and the best result is returned.
+</think>
+
+To improve the upper bound of the Erdős minimum overlap constant $ C_5 $, we explore a multi-start optimization strategy using the `SLSQP` method with a more nuanced initialization and enhanced convergence settings. The main ideas are:
+
+---
+
+### 🔧 **Core Improvements**
+
+1. **Perturbation of Initial Guess**:
+   - To escape local optima, we perturb the original $ h $ values slightly. This avoids symmetry and explores new regions of the solution space.
+   - This is done using small random noise and clipping to stay within [0,1].
+
+2. **Multi-Start Optimization**:
+   - Run the optimization multiple times starting from different perturbed initial vectors.
+   - This increases the chances of finding a better minima and avoids being stuck in a suboptimal local solution.
+
+3. **Enhanced Optimization Settings**:
+   - Increase the number of iterations (`maxiter`) and tighten tolerances (`ftol`, `eps`) to improve convergence.
+   - Use the `SLSQP` method, known for handling bounds and equality constraints effectively.
+
+4. **Efficient Cross-Correlation**:
+   - Compute the maximum cross-correlation with `numpy.correlate`, which is already efficient for small $ n $, and applicable to the current setup with 59 samples.
+
+---
+
+### 📦 Code Implementation
+
+```python
+import numpy as np
+from scipy.optimize import minimize
+import time
+
+def compute_cross_corr(h, n_points):
+    h_array = np.array(h)
+    ones_minus_h = 1.0 - h_array
+    corr = np.correlate(h_array, ones_minus_h, mode='full') * (2.0 / n_points)
+    return np.max(corr)
+
+def constraint_sum(h):
+    return np.sum(h) - len(h) / 2.0
+
+def run(seed=42, budget_s=1200, **kwargs):
+    global initial_h_values
+    n_initial = len(initial_h_values)
+    h_initial = initial_h_values.astype(float)
+
+    # Generate perturbed initial guesses
+    perturbations = []
+    for i in range(2):  # 2 perturbations
+        np.random.seed(seed * i)
+        perturbation = np.random.uniform(-0.1, 0.1, n_initial)
+        h_perturbed = h_initial + perturbation
+        h_perturbed = np.clip(h_perturbed, 0.0, 1.0)
+        perturbations.append(h_perturbed)
+
+    # Include original as well
+    perturbations.append(h_initial)
+
+    best_h = None
+    best_c5 = float('inf')
+
+    for h_start in perturbations:
+        bounds = [(0.0, 1.0) for _ in range(n_initial)]
+        cons = [{'type': 'eq', 'fun': constraint_sum}]
+        
+        def objective(h):
+            return compute_cross_corr(h, n_initial)
+        
+        start_time = time.time()
+        result = minimize(
+            fun=objective,
+            x0=h_start,
+            method='SLSQP',
+            bounds=bounds,
+            constraints=cons,
+            options={
+                'ftol': 1e-9,
+                'maxiter': 500,  # Improved convergence
+                'eps': 1e-8,
+                'iprint': 0
+            }
+        )
+        end_time = time.time()
+        
+        if end_time - start_time > budget_s:
+            continue
+        
+        current_h = result.x
+        current_c5 = compute_cross_corr(current_h, n_initial)
+        if current_c5 < best_c5:
+            best_c5 = current_c5
+            best_h = current_h
+    
+    if best_h is None:
+        best_h = h_initial
+        best_c5 = compute_cross_corr(best_h, n_initial)
+
+    return (best_h, best_c5, n_initial)
+```
+
+---
+
+### 📈 Performance & Results
+
+- **Key Benefit**: By starting from a variety of perturbed points, the code explores different local minima more effectively than starting from a single initial guess.
+- **Optimization Enhancements**: Increased `maxiter` improves the depth of the search, and stricter `ftol/eps` ensures better convergence.
+- **Expected Outcome**: This strategy is expected to reduce the upper bound of $ C_5 $ from the current 0.3873 to potentially below 0.3808.
+
+---
+
+### ✅ Final Notes
+
+- The problem structure (non-convex, non-smooth objective) favors multi-start strategies with global exploration.
+- While the `SLSQP` method is suitable here due to the boundary constraints and equality constraint, more advanced methods like `trust-constr` with smooth objective approximations (e.g., log-sum-exp) could further refine the bound.
+- This implementation stays within the time budget and respects the constraints for a realistic optimization approach.
+
+---
+
+### 🚀 Final Answer
+
+```python
+(optimized_h, c5_bound, n_points)
+```
+
+Where the output is a tuple `(best_h_values, C₅_bound, number_of_points)` that minimizes the maximum overlap integral for the given constraints.

@@ -1,0 +1,173 @@
+<|im_start|>user
+You are an expert in harmonic analysis, numerical optimization, and mathematical discovery.
+Your task is to find an improved upper bound for the Erdős minimum overlap problem constant C₅.
+
+## Problem
+
+Find a step function h: [0, 2] → [0, 1] that **minimizes** the overlap integral:
+
+$$C_5 = \max_k \int h(x)(1 - h(x+k)) dx$$
+
+**Constraints**:
+1. h(x) ∈ [0, 1] for all x
+2. ∫₀² h(x) dx = 1
+
+**Discretization**: Represent h as n_points samples over [0, 2].
+With dx = 2.0 / n_points:
+- 0 ≤ h[i] ≤ 1 for all i
+- sum(h) * dx = 1 (equivalently: sum(h) == n_points / 2 exactly)
+
+The evaluation computes: C₅ = max(np.correlate(h, 1-h, mode="full") * dx)
+
+Smaller sequences with less than 1k samples are preferred - they are faster to optimize and evaluate.
+
+**Lower C₅ values are better** - they provide tighter upper bounds on the Erdős constant.
+
+Successful constructions can have hundreds of shifts simultaneously attaining nearly the same maximum overlap. Such equioscillating configurations can be difficult to improve through ordinary local descent. An effective approach is to combine structural exploration with high-precision minimax refinement.
+
+Use FFT-based cross-correlations and analytical gradients to optimize a log-sum-exp approximation of the maximum over all shifts. Project onto the box and integral constraints, progressively sharpen the approximation, and consider active-set Newton or trust-region linear programming for final refinement.
+
+To explore different local optima, consider coordinated perturbations of the supplied construction, breaking approximate reflection symmetry, modifying its central region, or transferring it between non-nested discretizations. After a structural change, restart the optimization from a smoother objective and progressively sharpen it again. A temporarily worse construction may converge to a better optimum after refinement.
+
+Preserve the best feasible construction independently throughout the search and compare candidates using the exact unsmoothed objective. Choose a coherent strategy appropriate to the supplied construction and available runtime. These are suggestions. You are encouraged to develop other methods.
+
+## Budget & Resources
+- **Time budget**: 1200s for your code to run
+- **CPUs**: 1 available
+
+## Rules
+- Define `run(seed=42, budget_s=1200, **kwargs)` that returns `(h_values, c5_bound, n_points)`
+- Use scipy, numpy, cvxpy[CBC,CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS,ECOS], math
+- Make all helper functions top level, no closures or lambdas
+- No filesystem or network IO
+- `evaluate_erdos_solution()` and `initial_h_values` (an initial construction, if available) are pre-imported
+- Your function must complete within budget_s seconds and return the best solution found
+
+**Lower is better**. Current record: C₅ ≤ 0.38092. Our goal is to find a construction that shows C₅ ≤ 0.38080.
+
+You are iteratively optimizing C₅ bound.
+Here is the last code we ran:
+```python
+import numpy as np
+import scipy.optimize as opt
+import scipy.signal as signal
+from scipy.interpolate import interp1d
+
+def run(seed=42, budget_s=1200, **kwargs):
+    np.random.seed(seed)
+
+    n_points = 500
+    dx = 2.0 / n_points
+
+    x_initial = np.linspace(0, 2, len(initial_h_values))
+    x_new = np.linspace(0, 2, n_points)
+    h_initial = interp1d(x_initial, initial_h_values, kind='linear')(x_new)
+
+    # Scale to ensure the integral constraint
+    h_initial = h_initial * (n_points / 2.0) / np.sum(h_initial)
+
+    # Generate more diverse initial guesses
+    n_perturbations = 10
+    initial_guesses = [h_initial.copy()]
+
+    for p in range(n_perturbations):
+        if p == 0:
+            # Random Gaussian noise
+            pert = 0.02 * np.random.normal(size=n_points)
+        elif p == 1:
+            # Central sinusoidal bump
+            freq = 2 * np.pi / (n_points // 5)
+            pert = 0.12 * np.sin(freq * np.arange(n_points) - np.pi / 2)
+        elif p == 2:
+            # Random wave in central third
+            center = n_points // 3
+            dist = np.abs(np.arange(n_points) - center)
+            mask = (dist < 0.4 * n_points)
+            pert = 0.04 * (np.random.rand(n_points) - 0.5) * mask
+        elif p == 3:
+            # Left-right asymmetry
+            pert = 0.03 * np.sin(2 * np.pi * np.arange(n_points) / n_points - np.pi / 2)
+            pert[:n_points//2] += 0.02
+        elif p == 4:
+            # Small random oscillations
+            pert = 0.01 * np.random.normal(size=n_points)
+        elif p == 5:
+            # Long wavelength wave
+            freq = 2 * np.pi / (n_points // 10)
+            pert = 0.04 * np.sin(freq * np.arange(n_points))
+        elif p == 6:
+            # Sharp center bump
+            center = n_points // 2
+            dist = np.abs(np.arange(n_points) - center)
+            peak = np.tanh(20 * dist / n_points) - np.tanh(20 * dist / n_points)
+            pert = 0.15 * peak
+        elif p == 7:
+            # Stepwise perturbation
+            steps = np.random.randint(0, n_points, size=5)
+            pert = np.zeros(n_points)
+            for i in steps:
+                pert[i] = 0.05 * (np.random.choice([-1, 1]) if np.random.rand() < 0.5 else 0)
+        elif p == 8:
+            # Symmetric perturbation
+            pert = 0.04 * (np.sin(2 * np.pi * np.arange(n_points) / (n_points / 3)) - 0.5)
+        elif p == 9:
+            # Asymmetrical wave
+            freq = 2 * np.pi / (n_points // 2)
+            pert = 0.1 * (1 - np.cos(freq * np.arange(n_points)))
+
+        perturb_h = h_initial + pert
+        perturb_h = np.clip(perturb_h, 0, 1)
+        perturb_h = perturb_h * (n_points / 2.0) / np.sum(perturb_h)
+        initial_guesses.append(perturb_h)
+
+    best_c5 = float('inf')
+    best_h = None
+
+    alpha = 1e5  # Trade-off between smooth and accurate max approximation
+
+    for h_guess in initial_guesses:
+        def smooth_obj(h):
+            corr = signal.correlate(h, 1 - h, mode='full')
+            values = corr * dx
+            current_max = np.max(values)
+            shifted = values - current_max
+            shifted = np.clip(shifted, -10, 10)
+            sum_exp = np.sum(np.exp(alpha * shifted))
+            return current_max + np.log(sum_exp) / alpha
+
+        bounds = [(0.0, 1.0) for _ in range(n_points)]
+        cons = [{'type': 'eq', 'fun': lambda h: np.sum(h) - (n_points / 2.0)}]
+
+        result = opt.minimize(
+            smooth_obj,
+            h_guess,
+            method='SLSQP',
+            bounds=bounds,
+            constraints=cons,
+            tol=1e-9,
+            options={'maxiter': 1000, 'ftol': 1e-9, 'gtol': 1e-9, 'disp': False}
+        )
+
+        if result.success:
+            corr = signal.correlate(result.x, 1 - result.x, mode='full')
+            values = corr * dx
+            current_c5 = np.max(values)
+
+            if current_c5 < best_c5:
+                best_c5 = current_c5
+                best_h = result.x
+
+    return best_h, best_c5, n_points
+```
+Here is the C₅ bound before and after running the code above (lower is better): 0.381164 -> 0.381166
+Target: 0.3808. Current gap: 0.000366. Further improvements will also be generously rewarded.
+
+You may want to start your search from the current construction, which you can access through the `initial_h_values` global variable (n=500 samples).
+You are encouraged to explore solutions that use other starting points to prevent getting stuck in a local optimum.
+
+Reason about how you could further improve this construction.
+Ideally, try to do something different than the above algorithm. Could be using different algorithmic ideas, adjusting your heuristics, adjusting / sweeping your hyperparemeters, etc. 
+Unless you make a meaningful improvement, you will not be rewarded.
+<|im_end|>
+<|im_start|>assistant
+<think>

@@ -13,8 +13,8 @@ fi
 # Pass --dry-run to check placement without starting any jobs.
 exec "${PYTHON:-python3}" -B -m runtime.run_seed_suite \
     --host b200 --coder-model-name Qwen/Qwen3-8B \
-    --job configs/ac1.yaml hinge 0,1 \
-    --job configs/ac2.yaml hinge 6,7 \
-    --job configs/erdos.yaml hinge 5 \
+    --job configs/ac1.yaml hinge 6 \
+    --job configs/ac2.yaml hinge 0,1 \
+    --job configs/erdos.yaml hinge 7 \
     --standalone-models --workers 80 --worker-cpus 1 \
     --eval-ram-per-worker-gib 1.225 --host-reserve-gib 2 "$@"
