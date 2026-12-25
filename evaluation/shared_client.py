@@ -20,7 +20,7 @@ from evaluation.shared_service import PROTOCOL, atomic_json, receive, send
 # Launch paths, free-memory estimates and resume flags change after a restart.
 EVALUATION_CONFIG_KEYS = (
     "problem", "problem_type", "fail_score", "eval_cpus", "budget_s",
-    "sandbox_timeout_s", "ac1_ttt_rollouts", "context_short", "seed",
+    "sandbox_timeout_s", "ac1_ttt_rollouts", "ac2_prompt", "context_short", "seed",
     "target", "num_seed_states", "verification_timeout_s", "eval_memory_mb",
 )
 WEIGHTED_CONFIG_KEYS = ("eval_python", "local_eval_workers")

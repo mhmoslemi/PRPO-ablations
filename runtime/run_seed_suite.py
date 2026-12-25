@@ -60,6 +60,9 @@ def parser():
                            help="Use standalone CPU affinity, threading and training defaults. "
                                 "Only the shared evaluator is pinned.")
     result.add_argument("--coder-model-name", help="Override the B300 checkpoint or B200 YAML model.")
+    result.add_argument("--resume-job", action="append", nargs=2, default=[], metavar=("NAME", "RUN_DIR"),
+                        help="Resume one --job from its latest checkpoint, e.g. --resume-job erdos-hinge-s42 runs/RUN. "
+                             "Other jobs start fresh.")
     result.add_argument("--resume-suite", help="Recover saved AC2 jobs from a previous shared suite directory.")
     result.add_argument("--sandbox-timeout-s", type=suite._positive_int,
                         help="Override the candidate sandbox timeout in seconds for every job in this launch.")
@@ -90,6 +93,28 @@ def parse_runs(value):
     if len(runs) != len(set(runs)):
         raise ValueError("--runs must not repeat a MODE:SEED pair")
     return runs
+
+
+def _resume_job(name, directory, jobs):
+    """Use ordinary checkpoint resume, with the job's own YAML and the new suite's evaluator."""
+    from models.coder_profiles import same_coder_checkpoint
+
+    if name not in jobs:
+        raise ValueError(f"Unknown --resume-job {name!r}; expected one of {', '.join(jobs)}")
+    job = jobs[name]
+    if "run_dir" in job:
+        raise ValueError(f"Repeated --resume-job for {name}")
+    run = Path(directory).expanduser().resolve()
+    saved = json.loads((run / "config.json").read_text())
+    for key in ("problem", "advantage_mode", "seed", "evaluation_backend"):
+        if saved.get(key) != job[key]:
+            raise ValueError(f"{name}: {key} differs from the saved run in {run}")
+    if not same_coder_checkpoint(saved.get("coder_model_name"), job["coder_model_name"]):
+        raise ValueError(f"{name}: coder model differs from the saved run in {run}")
+    if not (run / "training_state.pt").is_file():
+        raise ValueError(f"{name}: missing training_state.pt in {run}")
+    job["run_dir"] = str(run)
+    job["command"].extend(["--resume", str(run)])
 
 
 def _resume_ac2_jobs(directory, jobs):
@@ -147,6 +172,8 @@ def _run_specs(args):
             raise ValueError("--job cannot be combined with --config, --gpus, --gpus-per-run or --resume-suite")
         entries = [(path, mode, None, suite.parse_ids(ids)) for path, mode, ids in args.job]
     else:
+        if args.resume_job:
+            raise ValueError("--resume-job requires --job")
         if not args.config:
             raise ValueError("--runs requires --config")
         runs = parse_runs(args.runs)
@@ -268,6 +295,8 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
                       "coder_model_name": model_name, "evaluation_backend": "shared",
                       "evaluation_cpu_ids": eval_cpus, "evaluation_workers": args.workers,
                       "log": str(suite_dir / f"{name}.log"), "status": "planned"}
+    for name, directory in args.resume_job:
+        _resume_job(name, directory, jobs)
     memory = suite.suite_memory_plan(args, available_ram_gib, jobs, args.workers)
     if args.standalone_models and args.offload_budget_gib is None:
         # Keep the aggregate RAM fit check without imposing a per-trainer cap.
