@@ -993,6 +993,19 @@ def _prepare_entropic_overlap_group(
     return prepared
 
 
+def _raise_trainer_file_limit():
+    """Leave room for PyTorch's shared tensor descriptors, including on child ranks."""
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = 65536 if hard == resource.RLIM_INFINITY else min(65536, hard)
+    if soft != resource.RLIM_INFINITY and soft < target:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (OSError, ValueError) as error:
+            print(f"[train-fast] cannot raise open-file limit from {soft} to {target}: {error}", flush=True)
+
+
 class ProcessDistributedTrainer:
     """Fast LoRA trainer with one persistent Python process per GPU."""
 
@@ -1021,9 +1034,12 @@ class ProcessDistributedTrainer:
         if self._world_size < 1:
             raise ValueError("process-distributed training requires at least one GPU")
 
+        _raise_trainer_file_limit()
         self._context = mp.get_context("spawn")
         self._result_queue = self._context.Queue()
-        self._work_queue = self._context.Queue()
+        # Rank zero consumes its own examples on one GPU. A multiprocessing
+        # queue would allocate shared-memory descriptors for the whole batch.
+        self._work_queue = queue.SimpleQueue() if self._world_size == 1 else self._context.Queue()
         self._command_queues = {}
         self._processes = {}
 
@@ -1782,8 +1798,9 @@ class ProcessDistributedTrainer:
         # After consumers exit, pending rollout tensors cannot drain from the
         # feeder pipe. Joining that feeder at interpreter exit hangs forever.
         # Discard pending messages only when this trainer has stopped/aborted.
-        queues = [getattr(self, "_work_queue", None),
-                  getattr(self, "_result_queue", None)]
+        queues = [getattr(self, "_result_queue", None)]
+        if self._world_size > 1:
+            queues.append(self._work_queue)
         queues.extend(getattr(self, "_command_queues", {}).values())
         for queue in queues:
             if queue is not None:
